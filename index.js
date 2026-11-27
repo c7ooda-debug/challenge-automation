@@ -299,6 +299,48 @@ async function slotsOfBooking(bookingId) {
   return futureSlotsIndex.get(bookingId) || [];
 }
 
+// ---------- v80: مواعيد "تُحجز بقرار الإدارة بعد التثبيت" (slot_policies) ----------
+// مفتاح الموعد الأسبوعي = الفرع_المدرب_اليوم_دقائق البداية (نفس slot_policy_service.dart في التطبيق، ويوم الأسبوع: الاثنين=1 .. الأحد=7)
+function slotPolicyKey(branch, coachId, weekday, startTime) {
+  const b = String(branch || "").trim() || "sixth";
+  const c = String(coachId || "").trim() || "none";
+  return `${b}_${c}_${weekday}_${minutesOf(startTime)}`;
+}
+
+// عند إلغاء حجز "ثبّت موعدك" لم يُثبَّت: كل موعد أسبوعي عليه "بقرار الإدارة بعد التثبيت" يبقى محجوزًا لهذا الشهر
+// (يظهر للأعضاء محجوز) حتى تتيحه الإدارة أو تحجزه لعضو معيّن. يعيد عدد المواعيد الأسبوعية التي حُجزت للإدارة.
+async function holdManualSlots(b, month) {
+  if (!month || !Array.isArray(b.selections)) return 0;
+  const seen = new Set();
+  let n = 0;
+  for (const s of b.selections) {
+    if (!s) continue;
+    // المفتاح يُقرأ من وثيقة الموعد أولًا (تعرف المدرب الأصلي لو كان بديل يغطي اليوم) ثم من الاختيار نفسه
+    const candidates = [];
+    if (s.slotId) {
+      try {
+        const d = (await db.collection("available_slots").doc(String(s.slotId)).get()).data();
+        const dt = d ? parseYmd(d.date) : null;
+        if (d && dt) candidates.push(slotPolicyKey(d.branch || b.branch, d.origCoachId || d.coachId, dt.getDay() || 7, d.startTime));
+      } catch (e) { /* نكمل بمفتاح الاختيار */ }
+    }
+    if (typeof s.dayOfWeek === "number") candidates.push(slotPolicyKey(s.branch || b.branch, s.coachId, s.dayOfWeek, s.startTime));
+    for (const key of candidates) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const ref = db.collection("slot_policies").doc(key);
+        const snap = await ref.get();
+        if (!snap.exists || snap.data().manualRelease !== true) continue;
+        await ref.update({ heldMonths: FieldValue.arrayUnion(month), heldAt: FieldValue.serverTimestamp() });
+        n++;
+        break;
+      } catch (e) { console.log("manual hold failed:", key, e.message); }
+    }
+  }
+  return n;
+}
+
 async function releaseAllSlots(b, bookingId) {
   const done = new Set();
   for (const s of selectionsOf(b)) {
@@ -308,6 +350,8 @@ async function releaseAllSlots(b, bookingId) {
     for (const id of await slotsOfBooking(bookingId)) {
       if (!done.has(id)) { done.add(id); await releaseSlot(id, bookingId); }
     }
+    // v85: المتحرَّر لحجز الشهر القادم يُتاح للشهر كله (لا لأسبوعه الأول فقط)
+    await materializeAndMark(b, bookingId);
   }
 }
 
@@ -345,6 +389,8 @@ async function expireUnpaidBookings() {
         });
         if (ok) {
           await releaseAllSlots(b, doc.id);
+          // v81: الحجز الشهري غير المؤكد (لم يُسدَّد) على موعد معلَّم «بقرار الإدارة» يبقى محجوزًا حتى تقرر الإدارة
+          if (b.category === "monthly") { try { await holdManualSlots(b, b.cycleMonth || ""); } catch (e) { console.log("holdManualSlots failed", doc.id, e.message); } }
           cancelled++;
           await notify(parent, {
             title: "❌ تم إلغاء حجزك", body: `تم إلغاء حجز ${b.sport || ""} لأنه لم يُرفع إيصال صحيح خلال المهلة بعد رفض الإيصال، وأُتيح الموعد للآخرين.`,
@@ -372,6 +418,8 @@ async function expireUnpaidBookings() {
       });
       if (!ok) continue;
       await releaseAllSlots(b, doc.id);
+      // v81: الحجز الشهري غير المؤكد (لم يُسدَّد) على موعد معلَّم «بقرار الإدارة» يبقى محجوزًا حتى تقرر الإدارة
+      if (b.category === "monthly") { try { await holdManualSlots(b, b.cycleMonth || ""); } catch (e) { console.log("holdManualSlots failed", doc.id, e.message); } }
       cancelled++;
       await notify(parent, {
         title: "❌ تم إلغاء حجزك", body: `تم إلغاء حجز ${b.sport || ""} لعدم السداد خلال المهلة المحددة.`,
@@ -598,6 +646,108 @@ async function reserveOrCreateSlot(p) {
   throw new Error("slot-full");
 }
 
+// ===== v85 materialize begin =====
+// المتحرَّر من الدورة الشهرية يُتاح للشهر القادم كاملاً.
+// حجز "ثبّت موعدك" يحجز/ينشئ موعد الأسبوع الأول فقط من الشهر القادم، فعند تحريره (لم يثبّت / لم يسدد / ألغاه) كان يبقى
+// للشهر القادم أسبوع واحد فقط ولا يجد من يحجزه بقية الأسابيع. هذه الدالة تنشئ (إن لم تكن موجودة) أسابيع الشهر الناقصة
+// لكل موعد في الحجز: مفتوحة وفارغة وبنفس المدرب والفرع والمدة والسعة، فيُحجز الموعد للشهر كله. آمنة التكرار (لا تلمس موجوداً).
+const _matCache = new Set();
+
+function weekdayDatesInMonth(month, dayOfWeek, fromYmd) { // dayOfWeek: 1=الإثنين .. 7=الأحد
+  const [y, m] = String(month).split("-").map(Number);
+  const out = [];
+  const last = new Date(y, m, 0).getDate();
+  for (let d = 1; d <= last; d++) {
+    const dt = new Date(y, m - 1, d);
+    if ((dt.getDay() || 7) !== dayOfWeek) continue;
+    const str = `${y}-${pad(m)}-${pad(d)}`;
+    if (fromYmd && str < fromYmd) continue;
+    out.push(str);
+  }
+  return out;
+}
+
+async function materializeMonthSlots(b) {
+  if (!b || b.category !== "monthly") return 0;
+  const month = String(b.cycleMonth || "");
+  if (!/^\d{4}-\d{2}$/.test(month) || month <= ym(cairo())) return 0; // الشهر القادم وما بعده فقط؛ الشهر الحالي لا يُلمس
+  const today = ymd(cairo());
+  const rules = await activeSwapRules();
+  let created = 0;
+  for (const s of cycleSelections(b)) {
+    if (!s.startTime || !s.endTime) continue;
+    const branch = s.branch || b.branch || "sixth";
+    let dow = Number(s.dayOfWeek) || 0;
+    if (!dow && s.firstDate && typeof s.firstDate.toDate === "function") dow = cairo(s.firstDate.toDate()).getDay() || 7;
+    if (!dow) continue;
+    let src = null; // موعد الأسبوع الأول: منه نأخذ المدرب الأصلي والسعة والمدة
+    if (s.slotId) { try { src = (await db.collection("available_slots").doc(String(s.slotId)).get()).data() || null; } catch (e) { src = null; } }
+    const coachId = (src && src.origCoachId) || s.coachId || null;
+    const coachName = (src && src.origCoachName) || s.coachName || null;
+    const court = s.court ?? (src && src.court) ?? "";
+    const capacity = src && Number(src.capacity) > 0 ? Number(src.capacity) : 1;
+    for (const date of weekdayDatesInMonth(month, dow, today)) {
+      const key = [branch, date, s.startTime, coachId || coachName || "", court].join("|");
+      if (_matCache.has(key)) continue;
+      const snap = await db.collection("available_slots").where("date", "==", date).where("startTime", "==", s.startTime).get();
+      const same = snap.docs.filter((d) => (d.data().branch || "sixth") === branch && sameCoachSlot(d.data(), coachId, coachName));
+      if (same.length) { _matCache.add(key); continue; } // موجود (مفتوح أو محجوز): لا نغيّره
+      const sw = swapFor(rules, coachId, date, branch);
+      await db.collection("available_slots").add({
+        sport: b.sport || "Squash", bookingType: (src && src.bookingType) || b.type || "program", branch, date,
+        startTime: s.startTime, endTime: s.endTime,
+        ...(src && typeof src.durationMinutes === "number" ? { durationMinutes: src.durationMinutes } : {}),
+        coachId: sw ? sw.toCoachId : coachId, coachName: sw ? sw.toCoachName : coachName,
+        ...(sw ? { swapId: sw.id, origCoachId: coachId, origCoachName: coachName ?? sw.fromCoachName ?? null } : {}),
+        court, capacity, bookedCount: 0, bookedPlayers: [], isOpen: true,
+        openedByCycleRelease: true, createdAt: FieldValue.serverTimestamp(),
+      });
+      _matCache.add(key);
+      created++;
+    }
+  }
+  return created;
+}
+
+// يُنشئ أسابيع الشهر لحجز ملغى/محرَّر ويعلّمه (slotsMaterialized) فلا يُعاد عليه. لا يرمي أبداً.
+async function materializeAndMark(b, bookingId) {
+  try {
+    const n = await materializeMonthSlots(b);
+    if (bookingId) await db.collection("bookings").doc(bookingId).update({ slotsMaterialized: true });
+    return n;
+  } catch (e) {
+    console.log("materializeMonthSlots failed", bookingId || "", e.message);
+    return 0;
+  }
+}
+
+// كنس: كل حجز شهري ملغى للشهر القادم لم تُنشأ له الأسابيع (ألغاه العضو/الأدمن، أو أُلغي قبل هذا الإصدار)
+async function sweepFreedCycleSlots(nextMonth) {
+  const snap = await db.collection("bookings").where("cycleMonth", "==", nextMonth).where("status", "==", "cancelled").get();
+  let bookings = 0, slots = 0;
+  for (const d of snap.docs) {
+    const b = d.data();
+    if (b.category !== "monthly" || b.slotsMaterialized === true) continue;
+    slots += await materializeAndMark(b, d.id);
+    bookings++;
+  }
+  // المواعيد التي تركها أعضاء بالتبديل (من تطبيق العضو): يحدّدها الحجز بـ needsMaterialize + swapFreed
+  const sw = await db.collection("bookings").where("needsMaterialize", "==", true).get();
+  for (const d of sw.docs) {
+    const b = d.data();
+    try {
+      const freed = Array.isArray(b.swapFreed) ? b.swapFreed : [];
+      if (freed.length && b.category === "monthly") {
+        slots += await materializeMonthSlots({ ...b, selections: freed });
+      }
+      await d.ref.update({ needsMaterialize: false, swapFreed: FieldValue.delete() });
+      bookings++;
+    } catch (e) { console.log("swap materialize failed", d.id, e.message); }
+  }
+  return { bookings, slots };
+}
+// ===== v85 materialize end =====
+
 async function createNextCycleBooking(doc, anchor, nextMonth, holdEnd) { // يعيد true لو أنشأ حجزًا جديدًا
   const b = doc.data();
   const dup = await db.collection("bookings").where("cycleSourceId", "==", doc.id).where("cycleMonth", "==", nextMonth).limit(1).get();
@@ -743,19 +893,46 @@ async function runMonthlyCycle() {
   if (day > holdEnd && state.lastExpiredMonth !== currentMonth) {
     const snap = await db.collection("bookings").where("status", "==", "awaitingConfirmation").get();
     let n = 0;
+    let heldForAdmin = 0;
     for (const doc of snap.docs) {
       const cur = await cancelIfStatus(doc.ref, ["awaitingConfirmation"], `لم يتم التثبيت خلال المهلة المحددة (${holdStart}-${holdEnd})`);
       if (!cur) continue;
       n++;
       await releaseAllSlots(cur, doc.id);
+      // v80: المواعيد المعلَّمة "بقرار الإدارة بعد التثبيت" لا تُفتح للجميع؛ تبقى محجوزة حتى تقرر الإدارة
+      let held = 0;
+      try { held = await holdManualSlots(cur, cur.cycleMonth || nextMonth); } catch (e) { console.log("holdManualSlots failed", doc.id, e.message); }
+      heldForAdmin += held;
       await notify(String(cur.parentId || ""), {
         title: "❌ انتهت مهلة تثبيت موعدك",
-        body: `لم يتم تثبيت موعدك الشهري (${cur.sport || ""} - ${summaryOf(cur)}) في الوقت المحدد، وأصبح متاحاً لغيرك.`,
+        // v84: اشتراكه الحالي يستمر حتى نهاية الشهر، وبلا برنامج أساسي للشهر القادم؛ يحجز أساسياً عند فتح الحجز للجميع
+        body: (held > 0
+          ? `لم يتم تثبيت موعدك الشهري (${cur.sport || ""} - ${summaryOf(cur)}) في الوقت المحدد، وتم تحويل التصرف فيه إلى الإدارة.`
+          : `لم يتم تثبيت موعدك الشهري (${cur.sport || ""} - ${summaryOf(cur)}) في الوقت المحدد، وأصبح متاحاً لغيرك.`)
+          + ` اشتراكك الحالي يستمر حتى نهاية الشهر. يمكنك حجز برنامج أساسي للشهر القادم من «اشتراك شهري» عند فتح الحجز للجميع (يوم ${openToAll} من الشهر)، حسب مستواك والمتاح.`,
         type: "cancellation", relatedId: doc.id,
       });
     }
     await stateRef.set({ lastExpiredMonth: currentMonth }, { merge: true });
-    console.log("unconfirmed holds cancelled:", n);
+    console.log("unconfirmed holds cancelled:", n, "| held for admin:", heldForAdmin);
+    if (heldForAdmin > 0) {
+      try {
+        await notifyAdmins({
+          title: "📌 مواعيد بانتظار قرار الإدارة",
+          body: `انتهت فترة التثبيت وبقي ${heldForAdmin} موعد محجوزًا بانتظار قرارك (إتاحته للأعضاء أو حجزه لعضو معيّن). تجده في: لوحة الإدارة ← شروط المواعيد.`,
+          type: "schedule",
+        });
+      } catch (e) { console.log("notifyAdmins failed", e.message); }
+    }
+  }
+
+  // ب-2) v85: كنس المتحرَّر: كل ما أُلغي للشهر القادم (بغير الأتمتة أو قبل هذا الإصدار) يُتاح كاملاً. مرة كل نصف ساعة من أول يوم تثبيت.
+  if (day >= holdStart && Date.now() - Number(state.lastFreedSweepMs || 0) > 30 * 60 * 1000) {
+    try {
+      const r = await sweepFreedCycleSlots(nextMonth);
+      console.log("freed cycle slots swept:", r.bookings, "bookings,", r.slots, "slots created");
+    } catch (e) { console.log("sweepFreedCycleSlots failed", e.message); }
+    await stateRef.set({ lastFreedSweepMs: Date.now() }, { merge: true });
   }
 
   // ج) تذكير السداد قبل آخر موعد بيوم وفي يومه (بعد التاسعة صباحًا)
@@ -953,6 +1130,37 @@ async function pointsByParent() {
   return out;
 }
 
+// المرشح الذي يقترحه النظام الآن: أعلى المرتّبين نقاطًا ممن لم يعتذروا ولم يتجاوزهم الأدمن (-1 = لا أحد)
+function suggestedIndexOf(o) {
+  const queue = Array.isArray(o.queue) ? o.queue : [];
+  const declined = new Set((o.declinedIds || []).map(String));
+  const skipped = new Set((o.skippedIds || []).map(String));
+  for (let k = 0; k < queue.length; k++) {
+    const id = String(queue[k].playerId);
+    if (!declined.has(id) && !skipped.has(id)) return k;
+  }
+  return -1;
+}
+
+// إشعار اقتراح البديل للأدمن. relatedId = رقم العرض، فيفتح الضغط عليه شاشة «البدلاء بالنقاط» للموافقة وإرسال العرض للعضو.
+// declinedName: اسم من اعتذر للتو (عند اقتراح بديل آخر بعد الرفض)
+function suggestionNotice(o, cand, offerId, declinedName) {
+  const when = `${o.date} ${o.startTime || ""}`.trim();
+  const next = !!declinedName;
+  return {
+    title: next ? "اقتراح بديل آخر" : "اقتراح بديل لموعد شاغر",
+    titleEn: next ? "Another replacement suggested" : "Replacement suggestion for a free slot",
+    body: next
+      ? `رفض ${declinedName} موعد ${when}. يقترح النظام الآن ${cand.playerName} (${cand.points} نقطة). اضغط للموافقة وإرسال العرض له.`
+      : `اعتذر ${o.apologizerName} عن تمرينة ${when}. يقترح النظام ${cand.playerName} (${cand.points} نقطة) بديلاً. اضغط للموافقة وإرسال العرض له.`,
+    bodyEn: next
+      ? `${declinedName} declined ${when}. The system now suggests ${cand.playerName} (${cand.points} pts). Tap to approve and send the offer.`
+      : `${o.apologizerName} apologized for ${when}. The system suggests ${cand.playerName} (${cand.points} pts) as a replacement. Tap to approve and send the offer.`,
+    type: "booking",
+    relatedId: offerId,
+  };
+}
+
 // أ) عروض جديدة: بناء قائمة المرشحين بالنقاط وإبلاغ الأدمن
 async function buildPendingOffers() {
   const snap = await db.collection(OFFERS).where("status", "==", "pending").get();
@@ -966,12 +1174,7 @@ async function buildPendingOffers() {
       continue;
     }
     if (!(await claimOffer(doc.ref, "pending", { status: "open", queue }))) continue;
-    await notifyAdmins({
-      title: "اقتراح بديل لموعد شاغر", titleEn: "Replacement suggestion for a free slot",
-      body: `اعتذر ${o.apologizerName} عن تمرينة ${o.date} ${o.startTime}. النظام يقترح ${queue[0].playerName} (${queue[0].points} نقطة). افتح "البدلاء بالنقاط" للاعتماد.`,
-      bodyEn: `${o.apologizerName} apologized for ${o.date} ${o.startTime}. Suggested: ${queue[0].playerName} (${queue[0].points} pts). Open "Replacements".`,
-      type: "booking",
-    });
+    await notifyAdmins(suggestionNotice(o, queue[0], doc.id, ""));
   }
 }
 
@@ -1027,16 +1230,33 @@ async function applyDecision(doc) {
   const c = queue[idx];
   const cName = String(c.playerName), cParent = String(c.parentId), cPlayer = String(c.playerId);
 
-  // الرفض: القرار يرجع للأدمن ليختار مرشحًا آخر
+  // الرفض: يقترح النظام المرشح التالي (الأعلى نقاطًا ممن لم يعتذروا ولم يتجاوزهم الأدمن)،
+  // ويرجع القرار للأدمن ليوافق ويُرسَل العرض للمرشح الجديد. لو اعتذر الجميع يُفتح الموعد للحجز الفردي.
   if (o.status === "rejected") {
-    const declined = [...(o.declinedIds || []).map(String), cPlayer];
+    const declined = [...new Set([...(o.declinedIds || []).map(String), cPlayer])];
+    if (!queue.some((q) => !declined.includes(String(q.playerId)))) {
+      if (!(await claimOffer(doc.ref, "rejected", { status: "closed", currentParentId: "", declinedIds: declined, publicOpened: true, closedReason: "all_declined" }))) return;
+      if (o.publicOpened !== true) await publishSlot(o);
+      await notifyAdmins({
+        title: "اعتذر كل المرشحين", titleEn: "All candidates declined",
+        body: `رفض ${cName} موعد ${o.date} ${o.startTime} ولم يبقَ مرشحون؛ فُتح الموعد للحجز الفردي.`,
+        bodyEn: `${cName} declined ${o.date} ${o.startTime} and no candidates are left; the slot is now open for individual booking.`,
+        type: "booking", relatedId: doc.id,
+      });
+      return;
+    }
     if (!(await claimOffer(doc.ref, "rejected", { status: "open", currentParentId: "", declinedIds: declined }))) return;
-    await notifyAdmins({
-      title: "اعتذر المرشح عن البديل", titleEn: "Candidate declined the replacement",
-      body: `رفض ${cName} موعد ${o.date} ${o.startTime}. اختر مرشحاً آخر من "البدلاء بالنقاط".`,
-      bodyEn: `${cName} declined ${o.date} ${o.startTime}. Pick another candidate in "Replacements".`,
-      type: "booking",
-    });
+    const sIdx = suggestedIndexOf({ ...o, declinedIds: declined });
+    if (sIdx >= 0) {
+      await notifyAdmins(suggestionNotice(o, queue[sIdx], doc.id, cName));
+    } else {
+      await notifyAdmins({
+        title: "اعتذر المرشح عن البديل", titleEn: "Candidate declined the replacement",
+        body: `رفض ${cName} موعد ${o.date} ${o.startTime}. لا يوجد اقتراح تلقائي متبقٍ (المتبقون تجاوزتهم)؛ اختر يدوياً من "البدلاء بالنقاط" أو ألغِ التبديل.`,
+        bodyEn: `${cName} declined ${o.date} ${o.startTime}. No automatic suggestion is left (the rest were skipped); choose manually in "Replacements" or cancel the swap.`,
+        type: "booking", relatedId: doc.id,
+      });
+    }
     return;
   }
 

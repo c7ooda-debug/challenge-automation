@@ -32,3 +32,5 @@ jobs:
           FIREBASE_KEY: ${{ secrets.FIREBASE_KEY }}
           ONESIGNAL_APP_ID: ${{ secrets.ONESIGNAL_APP_ID }}
           ONESIGNAL_REST_KEY: ${{ secrets.ONESIGNAL_REST_KEY }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GOOGLE_SHEETS_SA: ${{ secrets.GOOGLE_SHEETS_SA }}

@@ -8,16 +8,6 @@
 // 8) تذكير اللاعبين/أولياء الأمور بحصص اليوم: إشعار صباحي + تذكير قبل الحصة بساعتين
 // 9) حذف حسابات الدخول نهائياً بعد حذف العضو من التطبيق   10) فحص الحسابات عند الطلب (حسابات بلا ملف / ملفات بلا حساب)
 // 11) تذكير الأدمن باعتماد جداول المدربين لغد (من 6 م، ومتابعة 9 م)   12) فريق كل مدرب (coach_players) بعد أن صارت القواعد تحجب غير الأيام المعتمدة
-//
-// v86 — توفير قراءات Firestore حتى تكفي الحصة اليومية (50 ألف قراءة) حتى موعد تجددها (10 ص بتوقيت القاهرة):
-//  • كاش لكل تشغيل: إعدادات الأكاديمية / server_state / قائمة الأدمن / قائمة المدربين تُقرأ مرة واحدة بدل عدة مرات.
-//  • الحجوزات بانتظار السداد كانت تُقرأ كاملة مرتين كل تشغيل (أكبر مستهلك آخر الشهر). الآن تُقرأ مرة واحدة،
-//    وفقط عند وجود تغيير (عدّاد count = قراءة واحدة) أو حلول موعد إلغاء/تذكير/مخالفة، ومع فحص كامل احتياطي كل ساعة.
-//  • كنس مواعيد الشهر المتحرَّرة لا يعيد قراءة كل الحجوزات الملغاة إلا لو زاد عددها.
-//  • إشعار المدرب الصباحي: بعد انتهائه لا تُقرأ قائمة المدربين كل 5 دقائق.
-//  • تذكير الحصص: يفحص عند حلول موعد تذكير أو كل 20 دقيقة كحد أقصى (بدل كل 10 دقائق دائمًا).
-//  • فريق المدرب: مرة يوميًا بعد تجدد الحصة (بدل مرتين).
-//  • وضع الفحص (MODE=check) يستخدم count بدل قراءة كل الوثائق.
 
 const admin = require("firebase-admin");
 const FieldValue = admin.firestore.FieldValue;
@@ -39,22 +29,6 @@ const VENDOR_TIMEOUT_MIN = 180;          // مهلة رد البائع (دقائ
 const DAY_START = 10, DAY_END = 22;      // ساعات العمل المحتسبة (10ص - 10م بتوقيت القاهرة)
 const SHOP_PAY_WINDOW_MS = 24 * 3600 * 1000; // مهلة سداد المتجر
 // ==============================================
-
-// ===== v86: كاش لكل تشغيل — الوثيقة/الاستعلام المشترك يُقرأ مرة واحدة فقط في التشغيل =====
-// يُمسح تلقائيًا عند فشل أي مهمة (withRetry) حتى تعيد المحاولة القراءة من جديد.
-const _runCache = new Map();
-function once(key, fn) {
-  if (!_runCache.has(key)) {
-    _runCache.set(key, Promise.resolve().then(fn).catch((e) => { _runCache.delete(key); throw e; }));
-  }
-  return _runCache.get(key);
-}
-const academyConfig = () => once("academy_config", async () => (await db.collection("system_settings").doc("academy_config").get()).data() || {});
-const serverStateRef = () => db.collection("system_settings").doc("server_state");
-const serverState = () => once("server_state", async () => (await serverStateRef().get()).data() || {});
-const coachUsers = () => once("coach_users", () => db.collection("users").where("role", "==", "coach").get());
-// عدّاد count: يُحسب قراءة واحدة لكل 1000 وثيقة مطابقة (بدل قراءة كل وثيقة)
-async function countOf(q) { return (await q.count().get()).data().count; }
 
 const pad = (n) => String(n).padStart(2, "0");
 // تاريخ "حائط" بتوقيت القاهرة (للحسابات فقط)
@@ -143,12 +117,11 @@ async function logPush(batchId, kind, n, result, error) {
   }
 }
 
-// known: بيانات ملف المستخدم لو كانت مقروءة مسبقًا (توفّر قراءة)
-async function notify(uid, n, known) {
+async function notify(uid, n) {
   if (!uid) return;
   try {
-    const u = known || (await db.collection("users").doc(uid).get()).data();
-    if (u && u.notificationsMuted === true) {
+    const u = await db.collection("users").doc(uid).get();
+    if (u.exists && u.data().notificationsMuted === true) {
       await logPush(db.collection("push_log").doc().id, "single", n, { [uid]: "muted" });
       return;
     }
@@ -178,11 +151,9 @@ async function notify(uid, n, known) {
   }
 }
 
-// v86: قائمة الأدمن تُقرأ مرة واحدة في التشغيل (كانت تُقرأ مع كل تنبيه للأدمن)
 async function notifyAdmins(n) {
-  const admins = await once("admins", async () =>
-    (await db.collection("users").where("role", "in", ["admin", "technicalManager"]).get()).docs.map((d) => ({ id: d.id, data: d.data() })));
-  for (const a of admins) await notify(a.id, n, a.data);
+  const snap = await db.collection("users").where("role", "in", ["admin", "technicalManager"]).get();
+  for (const d of snap.docs) await notify(d.id, n);
 }
 
 // ---------- 1) طابور البائعين ----------
@@ -379,104 +350,34 @@ async function releaseAllSlots(b, bookingId) {
     for (const id of await slotsOfBooking(bookingId)) {
       if (!done.has(id)) { done.add(id); await releaseSlot(id, bookingId); }
     }
-    // v85: المتحرَّر لحجز الشهر القادم يُتاح للشهر كله (لا لأسبوعه الأول فقط)
-    await materializeAndMark(b, bookingId);
+    // v85: المتحرَّر لحجز الشهر القادم يُتاح للشهر كله (لا لأسبوعه الأول فقط). ما حجز كل أسابيعه (weeksHeld) أسابيعه موجودة أصلاً.
+    if (b.weeksHeld === true) { try { await db.collection("bookings").doc(bookingId).update({ slotsMaterialized: true }); } catch (e) {} }
+    else await materializeAndMark(b, bookingId);
   }
 }
 
-// ---------- v86: بوابة فحص الحجوزات بانتظار السداد ----------
-// كانت كل الحجوزات بانتظار السداد تُقرأ كاملة مرتين في كل تشغيل (كل 5 دقائق). آخر الشهر يكون فيها كل الاشتراكات الشهرية
-// للشهر القادم، فتستهلك وحدها عشرات الآلاف من القراءات يوميًا. الآن تُقرأ مرة واحدة فقط وعند الحاجة:
-//   - تغيّر عددها (count = قراءة واحدة)، أو وصلت موافقة جديدة (count على approvedAt = قراءة واحدة)،
-//   - أو حلّ موعد إلغاء / تذكير نصف المهلة / انتهاء مهلة إعادة رفع الإيصال / مخالفة الـ 48 ساعة،
-//   - أو تغيّرت مهلات السداد في الإعدادات أو بدأ شهر جديد، أو مرّت ساعة على آخر فحص كامل (احتياط).
-const PAY_MAX_STALE_MS = 60 * 60000;
-
-function payWindows(cfg) {
-  const clamp = (v, def) => (typeof v === "number" ? Math.min(Math.max(Math.round(v), 5), 10080) : def);
-  return {
-    training: clamp(cfg.payMinutesTraining, 60),
-    court: clamp(cfg.payMinutesCourt, 60),
-    monthlyMid: clamp(cfg.payMinutesMonthlyMid, 240),
-  };
-}
-
-function awaitingPaymentScan() {
-  return once("pay_scan", async () => {
-    const w = payWindows(await academyConfig());
-    const month = ym(cairo());
-    const cfgSig = `${month}|${w.training}|${w.court}|${w.monthlyMid}`;
-    const stRef = db.collection("automation_state").doc("pay_scan");
-    const st = (await stRef.get()).data() || {};
-    const awaitingQ = db.collection("bookings").where("status", "==", "approvedAwaitingPayment");
-    const count = await countOf(awaitingQ);
-    const now = Date.now();
-    let reason = "";
-    if (typeof st.scanAt !== "number") reason = "first";
-    else if (st.cfgSig !== cfgSig) reason = "config/month";
-    else if (st.count !== count) reason = "count";
-    else if (now >= Number(st.nextDueMs || 0)) reason = "due";
-    else if (now - st.scanAt >= PAY_MAX_STALE_MS) reason = "hourly";
-    else {
-      try {
-        const since = Timestamp.fromMillis(st.scanAt - 2 * 60000);
-        if ((await countOf(db.collection("bookings").where("approvedAt", ">", since))) > 0) reason = "new-approval";
-        // رفض إيصال جديد (يضبط receiptRetryUntil) حتى لو لم تتغير حالة الحجز ولا عدد الحجوزات → فحص فوري
-        // فتبقى مهلة إعادة رفع الإيصال دقيقة بلا تأخير
-        else {
-          const retryBase = Timestamp.fromMillis(Math.max(Number(st.maxRetryMs || 0), st.scanAt));
-          if ((await countOf(db.collection("bookings").where("receiptRetryUntil", ">", retryBase))) > 0) reason = "receipt-rejected";
-        }
-      } catch (e) { reason = "check-failed"; }
-    }
-    if (!reason) return null;
-    const snap = await awaitingQ.get();
-    console.log("awaiting-payment scan:", reason, snap.size, "docs");
-    let maxRetryMs = now;
-    for (const d of snap.docs) {
-      const u = d.data().receiptRetryUntil;
-      if (u && typeof u.toMillis === "function") maxRetryMs = Math.max(maxRetryMs, u.toMillis());
-    }
-    return {
-      maxRetryMs,
-      docs: snap.docs, stRef, cfgSig, w, month, count, startedAt: now,
-      cancelled: new Set(),
-      nextDue: now + PAY_MAX_STALE_MS,
-      due(ms) { if (Number.isFinite(ms) && ms < this.nextDue) this.nextDue = ms; },
-    };
-  });
-}
-
-async function savePayScan(scan) {
-  await scan.stRef.set({
-    scanAt: scan.startedAt,
-    count: Math.max(scan.count - scan.cancelled.size, 0),
-    cfgSig: scan.cfgSig,
-    nextDueMs: scan.nextDue,
-    maxRetryMs: scan.maxRetryMs,
-    updatedAt: FieldValue.serverTimestamp(),
-  });
-}
-
 async function expireUnpaidBookings() {
-  const scan = await awaitingPaymentScan();
-  if (!scan) { console.log("bookings awaiting payment: no change, scan skipped"); return; }
-  const { training, court, monthlyMid } = scan.w;
-  const curMonth = scan.month;
+  const cfg = (await db.collection("system_settings").doc("academy_config").get()).data() || {};
+  const clamp = (v, def) => (typeof v === "number" ? Math.min(Math.max(Math.round(v), 5), 10080) : def);
+  const training = clamp(cfg.payMinutesTraining, 60);
+  const court = clamp(cfg.payMinutesCourt, 60);
+  const monthlyMid = clamp(cfg.payMinutesMonthlyMid, 240);
+  const c = cairo();
+  const curMonth = `${c.getFullYear()}-${pad(c.getMonth() + 1)}`;
 
   const windowMin = (b) => {
     if (b.category === "monthly") return b.cycleMonth === curMonth ? monthlyMid : null;
     return String(b.type || "") === "courtBooking" ? court : training;
   };
 
+  const snap = await db.collection("bookings").where("status", "==", "approvedAwaitingPayment").get();
   let cancelled = 0, reminded = 0;
-  for (const doc of scan.docs) {
+  for (const doc of snap.docs) {
     const b = doc.data();
     const parent = String(b.parentId || "");
     // رُفض إيصاله: فرصة واحدة (receiptRetryUntil) ثم يُلغى ويتحرر الموعد — دون مخالفة لأن العضو حاول السداد
     if (b.receiptRetryUntil && typeof b.receiptRetryUntil.toMillis === "function") {
-      const until = b.receiptRetryUntil.toMillis();
-      if (Date.now() >= until) {
+      if (Date.now() >= b.receiptRetryUntil.toMillis()) {
         const ok = await db.runTransaction(async (tx) => {
           const cur = (await tx.get(doc.ref)).data();
           if (!cur || cur.status !== "approvedAwaitingPayment") return false;
@@ -488,7 +389,6 @@ async function expireUnpaidBookings() {
           return true;
         });
         if (ok) {
-          scan.cancelled.add(doc.id);
           await releaseAllSlots(b, doc.id);
           // v81: الحجز الشهري غير المؤكد (لم يُسدَّد) على موعد معلَّم «بقرار الإدارة» يبقى محجوزًا حتى تقرر الإدارة
           if (b.category === "monthly") { try { await holdManualSlots(b, b.cycleMonth || ""); } catch (e) { console.log("holdManualSlots failed", doc.id, e.message); } }
@@ -498,16 +398,13 @@ async function expireUnpaidBookings() {
             type: "cancellation", relatedId: doc.id,
           });
         }
-      } else {
-        scan.due(until);
       }
       continue;
     }
     if (!b.approvedAt) continue;
     const win = windowMin(b);
     if (win == null) continue;
-    const approvedMs = b.approvedAt.toMillis();
-    const elapsed = (Date.now() - approvedMs) / 60000;
+    const elapsed = (Date.now() - b.approvedAt.toMillis()) / 60000;
 
     if (elapsed >= win) {
       const ok = await db.runTransaction(async (tx) => {
@@ -521,7 +418,6 @@ async function expireUnpaidBookings() {
         return true;
       });
       if (!ok) continue;
-      scan.cancelled.add(doc.id);
       await releaseAllSlots(b, doc.id);
       // v81: الحجز الشهري غير المؤكد (لم يُسدَّد) على موعد معلَّم «بقرار الإدارة» يبقى محجوزًا حتى تقرر الإدارة
       if (b.category === "monthly") { try { await holdManualSlots(b, b.cycleMonth || ""); } catch (e) { console.log("holdManualSlots failed", doc.id, e.message); } }
@@ -530,12 +426,7 @@ async function expireUnpaidBookings() {
         title: "❌ تم إلغاء حجزك", body: `تم إلغاء حجز ${b.sport || ""} لعدم السداد خلال المهلة المحددة.`,
         type: "cancellation", relatedId: doc.id,
       });
-      continue;
-    }
-    // لم تنتهِ المهلة: نسجّل موعد الإلغاء (وموعد التذكير إن لم يُرسل) ليُفحص الحجز في وقته بالضبط
-    scan.due(approvedMs + win * 60000);
-    if (b.paymentReminderSent === true) continue;
-    if (elapsed * 2 >= win) {
+    } else if (elapsed * 2 >= win && b.paymentReminderSent !== true) {
       await doc.ref.update({ paymentReminderSent: true });
       reminded++;
       await notify(parent, {
@@ -543,8 +434,6 @@ async function expireUnpaidBookings() {
         body: `تذكير بموعد استحقاق الدفع لـ ${b.playerName || "عضو"}. تبقى أقل من نصف مهلة السداد لحجز ${b.sport || ""}، وبعدها سيُلغى تلقائياً!`,
         type: "payment", relatedId: doc.id,
       });
-    } else {
-      scan.due(approvedMs + win * 30000);
     }
   }
   console.log("bookings cancelled:", cancelled, "reminders:", reminded);
@@ -638,29 +527,17 @@ async function processPenalties() {
   console.log("penalties applied:", applied);
 }
 
-// v86: يستخدم نفس قراءة expireUnpaidBookings (كان يعيد قراءة كل الحجوزات بانتظار السداد مرة ثانية)
 async function processMonthlyOverdue() {
-  const scan = await awaitingPaymentScan();
-  if (!scan) return;
+  const snap = await db.collection("bookings").where("status", "==", "approvedAwaitingPayment").get();
   let applied = 0;
-  for (const d of scan.docs) {
-    if (scan.cancelled.has(d.id)) continue; // أُلغي في هذا التشغيل
+  for (const d of snap.docs) {
     const b = d.data();
     if (b.category !== "monthly" || b.strike48Counted === true || !b.approvedAt) continue;
-    const dueAt = b.approvedAt.toMillis() + 48 * 3600000;
-    if (Date.now() < dueAt) { scan.due(dueAt); continue; }
-    // القائمة مقروءة في بداية التشغيل: نتأكد ذريًا أنه ما زال بانتظار السداد ولم يُحتسب
-    const ok = await db.runTransaction(async (tx) => {
-      const cur = (await tx.get(d.ref)).data();
-      if (!cur || cur.status !== "approvedAwaitingPayment" || cur.strike48Counted === true) return false;
-      tx.update(d.ref, { strike48Counted: true });
-      return true;
-    });
-    if (!ok) continue;
+    if ((Date.now() - b.approvedAt.toMillis()) / 3600000 < 48) continue;
+    await d.ref.update({ strike48Counted: true });
     applied += await addStrike(b);
   }
   console.log("monthly overdue strikes:", applied);
-  await savePayScan(scan);
 }
 
 // ---------- 5) الدورة الشهرية (التثبيت / التجديد / السداد) ----------
@@ -730,6 +607,17 @@ function sameCoachSlot(d, coachId, coachName) {
   return String(d.coachName || "") === name || String(d.origCoachName || "") === name;
 }
 
+// v85: مقاعد الموعد = الأكبر بين العدّاد وما هو مدرج فعلاً (العدّاد وحده قد يتأخر عن القائمة فيُضاف عضو ثانٍ لموعد "فاضٍ")
+function seatsListed(players) {
+  let n = 0;
+  for (const x of players || []) { if (!x) continue; n += Number(x.seats) > 0 ? Number(x.seats) : 1; }
+  return n;
+}
+function occupiedSeats(d) { return Math.max(Number(d.bookedCount) || 0, seatsListed(d.bookedPlayers)); }
+// v85: معرّف ثابت للموعد الذي ننشئه نحن (نفس صيغة التطبيق): إنشاءان متزامنان لنفس الأسبوع يصبّان في مستند واحد لا اثنين
+const autoSlotId = ({ branch, date, startTime, coachKey, court }) =>
+  "auto_" + encodeURIComponent(`${branch}|${date}|${startTime}|${coachKey}|${court}`);
+
 async function reserveOrCreateSlot(p) {
   // كان يأخذ أول موعد بنفس الوقت أياً كان مدربه (فيقع اللاعب عند مدرب آخر أو يُتخطّى الأسبوع بصمت)
   const snap = await db.collection("available_slots")
@@ -742,22 +630,39 @@ async function reserveOrCreateSlot(p) {
   const mine = all.filter((d) => sameCoachSlot(d.data(), p.coachId, p.coachName));
   if (!mine.length) {
     const sw = swapFor(await activeSwapRules(), p.coachId, p.date, p.branch);
-    const ref = await db.collection("available_slots").add({
-      sport: p.sport, bookingType: p.bookingType, branch: p.branch, date: p.date,
-      startTime: p.startTime, endTime: p.endTime,
-      coachId: sw ? sw.toCoachId : (p.coachId ?? null), coachName: sw ? sw.toCoachName : (p.coachName ?? null),
-      ...(sw ? { swapId: sw.id, origCoachId: p.coachId, origCoachName: p.coachName ?? sw.fromCoachName ?? null } : {}),
-      court: p.court ?? "", capacity: 1, bookedCount: 1,
-      bookedPlayers: [{ playerId: p.playerId ?? null, playerName: p.playerName ?? null, bookingId: p.bookingId, category: "monthly" }],
-      isOpen: false, reservedByMonthly: true, createdAt: FieldValue.serverTimestamp(),
+    const ref = db.collection("available_slots").doc(autoSlotId({ branch: p.branch, date: p.date, startTime: p.startTime, coachKey: p.coachId || p.coachName || "", court: p.court ?? "" }));
+    const entry = { playerId: p.playerId ?? null, playerName: p.playerName ?? null, bookingId: p.bookingId, category: "monthly" };
+    const outcome = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists) { // أنشأه أحدهم قبل لحظة: نأخذ فيه مقعداً إن بقي
+        const d = snap.data();
+        const players = d.bookedPlayers || [];
+        if (players.some((x) => x && x.bookingId === p.bookingId)) return "ok";
+        const cap = d.capacity ?? 1, occ = occupiedSeats(d);
+        if (occ >= cap) return "full";
+        tx.update(ref, { bookedCount: occ + 1, bookedPlayers: [...players, entry], ...(occ + 1 >= cap ? { isOpen: false } : {}) });
+        return "ok";
+      }
+      tx.set(ref, {
+        sport: p.sport, bookingType: p.bookingType, branch: p.branch, date: p.date,
+        startTime: p.startTime, endTime: p.endTime,
+        coachId: sw ? sw.toCoachId : (p.coachId ?? null), coachName: sw ? sw.toCoachName : (p.coachName ?? null),
+        ...(sw ? { swapId: sw.id, origCoachId: p.coachId, origCoachName: p.coachName ?? sw.fromCoachName ?? null } : {}),
+        court: p.court ?? "", capacity: 1, bookedCount: 1,
+        bookedPlayers: [entry],
+        isOpen: false, reservedByMonthly: true, createdAt: FieldValue.serverTimestamp(),
+      });
+      return "ok";
     });
+    if (outcome === "full") throw new Error("slot-full");
     return ref.id;
   }
   for (const doc of mine) {
     try {
       await db.runTransaction(async (tx) => {
         const d = (await tx.get(doc.ref)).data();
-        const cap = d.capacity ?? 1, booked = d.bookedCount ?? 0;
+        if ((d.bookedPlayers || []).some((x) => x && x.bookingId === p.bookingId)) return; // v85: محجوز لنفس الحجز: لا مقعد ثانٍ
+        const cap = d.capacity ?? 1, booked = occupiedSeats(d);
         if (booked >= cap) throw new Error("slot-full");
         const players = [...(d.bookedPlayers || []), { playerId: p.playerId ?? null, playerName: p.playerName ?? null, bookingId: p.bookingId, category: "monthly" }];
         tx.update(doc.ref, { bookedCount: booked + 1, bookedPlayers: players, ...(booked + 1 >= cap ? { isOpen: false } : {}) });
@@ -776,7 +681,6 @@ async function reserveOrCreateSlot(p) {
 // للشهر القادم أسبوع واحد فقط ولا يجد من يحجزه بقية الأسابيع. هذه الدالة تنشئ (إن لم تكن موجودة) أسابيع الشهر الناقصة
 // لكل موعد في الحجز: مفتوحة وفارغة وبنفس المدرب والفرع والمدة والسعة، فيُحجز الموعد للشهر كله. آمنة التكرار (لا تلمس موجوداً).
 const _matCache = new Set();
-let _matFailed = false; // v86: هل فشل إنشاء أسابيع حجز ما في هذا الكنس؟ (فيُعاد الكنس الكامل في المرة القادمة)
 
 function weekdayDatesInMonth(month, dayOfWeek, fromYmd) { // dayOfWeek: 1=الإثنين .. 7=الأحد
   const [y, m] = String(month).split("-").map(Number);
@@ -818,7 +722,9 @@ async function materializeMonthSlots(b) {
       const same = snap.docs.filter((d) => (d.data().branch || "sixth") === branch && sameCoachSlot(d.data(), coachId, coachName));
       if (same.length) { _matCache.add(key); continue; } // موجود (مفتوح أو محجوز): لا نغيّره
       const sw = swapFor(rules, coachId, date, branch);
-      await db.collection("available_slots").add({
+      const newRef = db.collection("available_slots").doc(autoSlotId({ branch, date, startTime: s.startTime, coachKey: coachId || coachName || "", court }));
+      try {
+        await newRef.create({
         sport: b.sport || "Squash", bookingType: (src && src.bookingType) || b.type || "program", branch, date,
         startTime: s.startTime, endTime: s.endTime,
         ...(src && typeof src.durationMinutes === "number" ? { durationMinutes: src.durationMinutes } : {}),
@@ -826,9 +732,12 @@ async function materializeMonthSlots(b) {
         ...(sw ? { swapId: sw.id, origCoachId: coachId, origCoachName: coachName ?? sw.fromCoachName ?? null } : {}),
         court, capacity, bookedCount: 0, bookedPlayers: [], isOpen: true,
         openedByCycleRelease: true, createdAt: FieldValue.serverTimestamp(),
-      });
+        });
+        created++;
+      } catch (e) {
+        if (!(e && (e.code === 6 || /already exists/i.test(String(e.message))))) throw e; // موجود: أنشأه غيرنا قبل لحظة
+      }
       _matCache.add(key);
-      created++;
     }
   }
   return created;
@@ -841,28 +750,20 @@ async function materializeAndMark(b, bookingId) {
     if (bookingId) await db.collection("bookings").doc(bookingId).update({ slotsMaterialized: true });
     return n;
   } catch (e) {
-    _matFailed = true;
     console.log("materializeMonthSlots failed", bookingId || "", e.message);
     return 0;
   }
 }
 
 // كنس: كل حجز شهري ملغى للشهر القادم لم تُنشأ له الأسابيع (ألغاه العضو/الأدمن، أو أُلغي قبل هذا الإصدار)
-// v86: لا تُعاد قراءة كل الحجوزات الملغاة إلا لو تغيّر عددها (count = قراءة واحدة) أو فشل كنس سابق
-async function sweepFreedCycleSlots(nextMonth, state = {}) {
-  const cancelledQ = db.collection("bookings").where("cycleMonth", "==", nextMonth).where("status", "==", "cancelled");
-  let key = "";
-  try { key = `${nextMonth}:${await countOf(cancelledQ)}`; } catch (e) { key = ""; }
+async function sweepFreedCycleSlots(nextMonth) {
+  const snap = await db.collection("bookings").where("cycleMonth", "==", nextMonth).where("status", "==", "cancelled").get();
   let bookings = 0, slots = 0;
-  _matFailed = false;
-  if (!key || state.freedSweepKey !== key || state.freedSweepRetry === true) {
-    const snap = await cancelledQ.get();
-    for (const d of snap.docs) {
-      const b = d.data();
-      if (b.category !== "monthly" || b.slotsMaterialized === true) continue;
-      slots += await materializeAndMark(b, d.id);
-      bookings++;
-    }
+  for (const d of snap.docs) {
+    const b = d.data();
+    if (b.category !== "monthly" || b.slotsMaterialized === true) continue;
+    slots += await materializeAndMark(b, d.id);
+    bookings++;
   }
   // المواعيد التي تركها أعضاء بالتبديل (من تطبيق العضو): يحدّدها الحجز بـ needsMaterialize + swapFreed
   const sw = await db.collection("bookings").where("needsMaterialize", "==", true).get();
@@ -877,38 +778,140 @@ async function sweepFreedCycleSlots(nextMonth, state = {}) {
       bookings++;
     } catch (e) { console.log("swap materialize failed", d.id, e.message); }
   }
-  return { bookings, slots, key, retry: _matFailed };
+  return { bookings, slots };
 }
 // ===== v85 materialize end =====
+
+// ===== v85 full-month hold begin =====
+// الحجز الشهري يحجز الشهر كله من أول لحظة. كان تجديد "ثبّت موعدك" يحجز الأسبوع الأول فقط، فتبدو بقية أسابيعه فاضية
+// ويحجز فوقها آخرون (حجز فوق حجز)، ويظهر الحاجز كمن حجز جزءاً من برنامجه. هنا نحجز كل أسابيع الشهر (ونُنشئ الناقص).
+let _blocksCache = null;
+async function loadBlocksOnce() {
+  if (_blocksCache) return _blocksCache;
+  try { _blocksCache = (await db.collection("blocked_dates").get()).docs.map((d) => d.data()); } catch (e) { _blocksCache = []; }
+  return _blocksCache;
+}
+function timeMin(t) {
+  const m = String(t || "").match(/(\d{1,2}):(\d{2})\s*([AaPp][Mm])?/);
+  if (!m) return -1;
+  let h = Number(m[1]);
+  const ap = m[3] ? m[3].toLowerCase() : "";
+  if (ap === "pm" && h < 12) h += 12;
+  if (ap === "am" && h === 12) h = 0;
+  return h * 60 + Number(m[2]);
+}
+// نفس منطق SlotService.matchBlock(monthly: true) في التطبيق: يوم مغلق لا يُحجز فيه أسبوع من اشتراك شهري
+function closedForMonthly(blocks, branch, dateStr, startTime) {
+  const [y, mo, d] = dateStr.split("-").map(Number);
+  const dow = new Date(y, mo - 1, d).getDay() || 7;
+  const month = dateStr.slice(0, 7);
+  for (const b of blocks) {
+    if (b.branch && b.branch !== "all" && b.branch !== branch) continue;
+    const scope = b.scope || "day";
+    const applies = b.appliesTo || (scope === "month" ? "monthly" : "all");
+    if (applies !== "all" && applies !== "monthly") continue;
+    let period;
+    if (scope === "month") period = b.month === month;
+    else if (scope === "weekday") period = (b.month == null || b.month === month) && b.weekday === dow;
+    else period = b.date === dateStr;
+    if (!period) continue;
+    const times = Array.isArray(b.blockedTimes) ? b.blockedTimes : [];
+    if (!times.length) return true;
+    const t = timeMin(startTime);
+    if (times.includes(startTime) || (t >= 0 && times.some((x) => timeMin(x) === t))) return true;
+  }
+  return false;
+}
+
+// يحجز كل أسابيع [month] (من اليوم فصاعداً إن كان الشهر جارياً) لكل موعد في selections. لا يرمي.
+// يعيد { selections: المواعيد التي حُجز أسبوعها الأول بنجاح مع slotId/firstDate، problems: أسابيع تعذّر حجزها }
+async function holdAllWeeks({ b, bookingId, month, selections }) {
+  const blocks = await loadBlocksOnce();
+  const today = ymd(cairo());
+  const out = [];
+  const problems = [];
+  for (const s of selections) {
+    const dow = Number(s.dayOfWeek) || 0;
+    if (!dow || !s.startTime) continue;
+    const branch = s.branch || b.branch || "sixth";
+    let anchorId = null, anchorDate = null;
+    for (const date of weekdayDatesInMonth(month, dow, today)) {
+      if (closedForMonthly(blocks, branch, date, s.startTime)) continue;
+      try {
+        const id = await reserveOrCreateSlot({
+          date, startTime: s.startTime || "", endTime: s.endTime || "",
+          sport: b.sport || "Squash", bookingType: b.type || "program", branch,
+          coachId: s.coachId, coachName: s.coachName, court: s.court,
+          playerId: b.playerId, playerName: b.playerName, bookingId,
+        });
+        if (!anchorId) { anchorId = id; anchorDate = date; }
+      } catch (e) {
+        problems.push({ date, startTime: s.startTime, coachName: s.coachName ?? "", reason: String(e.message) === "slot-full" ? "full" : "error", heldBy: [] });
+      }
+    }
+    if (anchorId) {
+      const [y, mo, d] = anchorDate.split("-").map(Number);
+      out.push({ ...s, branch, slotId: anchorId, firstDate: Timestamp.fromDate(cairoMidnight(new Date(y, mo - 1, d))) });
+    }
+  }
+  return { selections: out, problems };
+}
+
+// إصلاح مرة واحدة لكل حجز: تجديدات الشهر القادم الموجودة (وقد حجزت الأسبوع الأول فقط) وما ورد في weeksPending
+async function completeNextMonthWeeks(nextMonth, { includeAll = false, limit = 25 } = {}) {
+  const live = ["awaitingConfirmation", "pendingReview", "approvedAwaitingPayment", "paymentSubmitted", "confirmed"];
+  let done = 0;
+  const seen = new Set();
+  const snaps = [];
+  if (includeAll) snaps.push(await db.collection("bookings").where("cycleMonth", "==", nextMonth).where("category", "==", "monthly").get());
+  snaps.push(await db.collection("bookings").where("weeksPending", "!=", null).get());
+  for (const snap of snaps) {
+    for (const d of snap.docs) {
+      if (done >= limit) return { done, exhausted: false };
+      if (seen.has(d.id)) continue;
+      seen.add(d.id);
+      const b = d.data();
+      if (b.category !== "monthly" || !live.includes(b.status)) continue;
+      const month = String(b.cycleMonth || "");
+      if (month < nextMonth && !(Array.isArray(b.weeksPending) && b.weeksPending.length)) continue; // الأشهر الماضية: فقط ما فيه نقص مسجَّل
+      if (b.weeksHeld === true && !(Array.isArray(b.weeksPending) && b.weeksPending.length)) continue;
+      const base = cycleSelections(b).map((s) => ({
+        dayOfWeek: Number(s.dayOfWeek) || (s.firstDate && s.firstDate.toDate ? (cairo(s.firstDate.toDate()).getDay() || 7) : 0),
+        startTime: s.startTime, endTime: s.endTime, coachId: s.coachId, coachName: s.coachName, court: s.court, branch: s.branch,
+      }));
+      const r = await holdAllWeeks({ b, bookingId: d.id, month, selections: base });
+      const upd = { weeksHeld: true };
+      upd.weeksPending = r.problems.length ? r.problems : FieldValue.delete();
+      await d.ref.update(upd);
+      done++;
+    }
+  }
+  return { done, exhausted: true };
+}
+// ===== v85 full-month hold end =====
 
 async function createNextCycleBooking(doc, anchor, nextMonth, holdEnd) { // يعيد true لو أنشأ حجزًا جديدًا
   const b = doc.data();
   const dup = await db.collection("bookings").where("cycleSourceId", "==", doc.id).where("cycleMonth", "==", nextMonth).limit(1).get();
   if (!dup.empty) return false; // أُنشئ من قبل
   const ref = db.collection("bookings").doc();
-  const out = [];
+  const base = [];
   for (const s of cycleSelections(b)) {
     if (!s.firstDate) continue;
     const orig = cairo(s.firstDate.toDate());
-    let t = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
-    while (t.getDay() !== orig.getDay()) t = new Date(t.getFullYear(), t.getMonth(), t.getDate() + 1);
     // الاشتراك الواحد قد يجمع مواعيد من أكثر من فرع: لكل موعد فرعه، وإلا فرع الحجز
-    const sBranch = s.branch || b.branch || "sixth";
-    try {
-      const slotId = await reserveOrCreateSlot({
-        date: ymd(t), startTime: s.startTime || "", endTime: s.endTime || "",
-        sport: b.sport || "Squash", bookingType: b.type || "program", branch: sBranch,
-        coachId: s.coachId, coachName: s.coachName, court: s.court,
-        playerId: b.playerId, playerName: b.playerName, bookingId: ref.id,
-      });
-      out.push({
-        dayOfWeek: t.getDay() || 7, startTime: s.startTime ?? null, endTime: s.endTime ?? null,
-        coachId: s.coachId ?? null, coachName: s.coachName ?? null, court: s.court ?? null,
-        branch: sBranch,
-        slotId, firstDate: Timestamp.fromDate(cairoMidnight(t)),
-      });
-    } catch (e) { console.log("slot skipped:", doc.id, e.message); }
+    base.push({
+      dayOfWeek: orig.getDay() || 7, startTime: s.startTime ?? "", endTime: s.endTime ?? "",
+      coachId: s.coachId ?? null, coachName: s.coachName ?? null, court: s.court ?? null, branch: s.branch || b.branch || "sixth",
+    });
   }
+  // v85: كل أسابيع الشهر القادم تُحجز الآن (لا الأسبوع الأول فقط)
+  const held = await holdAllWeeks({ b, bookingId: ref.id, month: nextMonth, selections: base });
+  const out = held.selections.map((s) => ({
+    dayOfWeek: s.dayOfWeek, startTime: s.startTime || null, endTime: s.endTime || null,
+    coachId: s.coachId ?? null, coachName: s.coachName ?? null, court: s.court ?? null,
+    branch: s.branch, slotId: s.slotId, firstDate: s.firstDate,
+  }));
   if (!out.length) return false;
   await ref.set({
     playerId: b.playerId ?? null, playerName: b.playerName ?? null, parentId: b.parentId ?? null,
@@ -918,6 +921,7 @@ async function createNextCycleBooking(doc, anchor, nextMonth, holdEnd) { // يع
     ...(b.isExtra === true ? { isExtra: true } : {}),
     status: "awaitingConfirmation", isAdminApproved: false,
     cycleMonth: nextMonth, cycleSourceId: doc.id, createdAt: FieldValue.serverTimestamp(),
+    weeksHeld: true, ...(held.problems.length ? { weeksPending: held.problems } : {}),
   });
   await notify(String(b.parentId || ""), {
     title: "📌 ثبّت موعدك الشهري الآن",
@@ -984,7 +988,7 @@ const PHASE_MSG = {
 
 async function runMonthlyCycle() {
   futureSlotsIndex = null; // قد تُنشأ مواعيد جديدة أثناء هذا التشغيل
-  const raw = await academyConfig();
+  const raw = (await db.collection("system_settings").doc("academy_config").get()).data() || {};
   const dayCfg = (v, f) => {
     const n = typeof v === "number" ? Math.trunc(v) : parseInt(v, 10);
     return Number.isNaN(n) ? f : Math.min(Math.max(n, 1), 28);
@@ -1061,13 +1065,18 @@ async function runMonthlyCycle() {
 
   // ب-2) v85: كنس المتحرَّر: كل ما أُلغي للشهر القادم (بغير الأتمتة أو قبل هذا الإصدار) يُتاح كاملاً. مرة كل نصف ساعة من أول يوم تثبيت.
   if (day >= holdStart && Date.now() - Number(state.lastFreedSweepMs || 0) > 30 * 60 * 1000) {
-    let extra = {};
     try {
-      const r = await sweepFreedCycleSlots(nextMonth, state);
+      const r = await sweepFreedCycleSlots(nextMonth);
       console.log("freed cycle slots swept:", r.bookings, "bookings,", r.slots, "slots created");
-      extra = { freedSweepKey: r.key, freedSweepRetry: r.retry };
     } catch (e) { console.log("sweepFreedCycleSlots failed", e.message); }
-    await stateRef.set({ lastFreedSweepMs: Date.now(), ...extra }, { merge: true });
+    // v85: كل أسابيع الشهر القادم لكل التجديدات (مرة واحدة لكل شهر ثم ما فيه نقص مسجَّل فقط)، لا الأسبوع الأول وحده
+    try {
+      const includeAll = state.weeksRepairMonth !== nextMonth;
+      const r2 = await completeNextMonthWeeks(nextMonth, { includeAll });
+      console.log("next-month weeks completed:", r2.done, "bookings", includeAll ? "(full pass)" : "");
+      if (includeAll && r2.exhausted) await stateRef.set({ weeksRepairMonth: nextMonth }, { merge: true });
+    } catch (e) { console.log("completeNextMonthWeeks failed", e.message); }
+    await stateRef.set({ lastFreedSweepMs: Date.now() }, { merge: true });
   }
 
   // ج) تذكير السداد قبل آخر موعد بيوم وفي يومه (بعد التاسعة صباحًا)
@@ -1474,14 +1483,7 @@ async function applyDecision(doc) {
 
   const text = `تمت إضافة ${cName} إلى تدريب يوم ${o.date} الساعة ${o.startTime || ""} ليوم واحد.\nملاحظة: بديل بالنقاط`;
   await notify(cParent, { title: "تعديل في موعد تدريب", body: text, type: "schedule" });
-  // للمدرب: من حلّ مكان من (بدون أي قراءات إضافية — الأسماء موجودة في العرض نفسه)
-  {
-    const date = String(o.date || "");
-    const dayWord = daysFromToday(date) === 0 ? "جدول اليوم" : `جدول يوم ${date}`;
-    const outName = String(o.apologizerName || "").trim() || "المعتذر";
-    await notifyCoach(String(o.coachDocId || ""), "تعديل في جدول التدريب",
-      `حل اللاعب (${cName}) مكان اللاعب (${outName}) في ${dayWord}${o.startTime ? ` الساعة ${o.startTime}` : ""}.`);
-  }
+  await notifyCoach(String(o.coachDocId || ""), "تعديل في جدول اليوم", text);
   await notifyAdmins({
     title: "تم قبول الترشيح", titleEn: "Nomination accepted",
     body: `${cName} قبل التمرينة وأُضيف لجدول ${o.date} فقط.`,
@@ -1501,18 +1503,13 @@ async function coachDailyNotice() {
   const now = cairo();
   if (now.getHours() < 6) return;
   const today = ymd(now);
-  const ref = serverStateRef();
-  const st = await serverState();
-  // v86: بعد أن يُعالَج كل المدربين اليوم لا نعيد قراءة قائمة المدربين في كل تشغيل
-  if (st.coachNoticeDate === today && st.coachNoticeAllDone === true) return;
+  const ref = db.collection("system_settings").doc("server_state");
+  const st = (await ref.get()).data() || {};
   const fresh = st.coachNoticeDate !== today;
   const done = new Set(fresh ? [] : (st.coachNoticeDone || []));
-  const coaches = await coachUsers();
-  if (coaches.docs.every((u) => done.has(u.id))) {
-    await ref.set({ coachNoticeDate: today, coachNoticeAllDone: true }, { merge: true });
-    return;
-  }
-  if (fresh) await ref.set({ coachNoticeDate: today, coachNoticeDone: [], coachNoticeAllDone: false }, { merge: true });
+  const coaches = await db.collection("users").where("role", "==", "coach").get();
+  if (coaches.docs.every((u) => done.has(u.id))) return;
+  if (fresh) await ref.set({ coachNoticeDate: today, coachNoticeDone: [] }, { merge: true });
   let sent = 0;
   for (const u of coaches.docs) {
     if (done.has(u.id)) continue;
@@ -1545,10 +1542,9 @@ async function coachDailyNotice() {
       title: "جدول تدريب اليوم متاح",
       body: `لديك ${active.length} حصة اليوم (${today}).\n${summary}${changes ? `\n(يتضمن ${changes} تعديل لهذا اليوم)` : ""}`,
       type: "schedule",
-    }, u.data());
+    });
     sent++;
   }
-  await ref.set({ coachNoticeAllDone: true }, { merge: true });
   console.log("coach daily notices sent:", sent);
 }
 
@@ -1558,8 +1554,6 @@ const REMIND_UNTIL_HOUR = 22;
 const REMIND_BEFORE_MIN = 120;   // تذكير قبل الحصة بساعتين
 const REMIND_SKIP_IF_MORNING_WITHIN_MIN = 150; // لا تذكير ثانٍ لو وصل الصباحي قبل أقل من ساعتين ونصف
 const REMIND_SCAN_EVERY_MIN = 10; // لا يُمسح جدول اليوم أكثر من مرة كل 10 دقائق (توفير قراءات Firestore)
-// v86: بين موعدي تذكير لا يُمسح الجدول إلا كل 20 دقيقة (لالتقاط حصص أُضيفت اليوم)؛ وعند حلول موعد تذكير يُمسح فورًا
-const REMIND_MAX_STALE_MIN = 20;
 const safeKey = (k) => String(k).replace(/[^A-Za-z0-9_]/g, "_");
 const fmtClock = (mins) => `${pad(Math.floor(mins / 60) % 24)}:${pad(mins % 60)}`;
 
@@ -1571,11 +1565,12 @@ async function memberSessionReminders() {
   const today = ymd(now);
   const stRef = db.collection("automation_state").doc(`reminders_${today}`);
   const st = (await stRef.get()).data() || {};
-  if (st.scanAt && Date.now() - st.scanAt < REMIND_SCAN_EVERY_MIN * 60000) return;
+  // v85: لا نمسح جدول اليوم (مئات المستندات) إلا حين يحين أقرب تذكير، أو كل 45 دقيقة على الأكثر لالتقاط ما أُضيف/نُقل بعد المسح
+  const adaptiveSkip = typeof st.nextDueMin === "number" && nowMin < st.nextDueMin - 1 && st.scanAt && Date.now() - st.scanAt < 45 * 60000;
+  if (st.scanAt && (adaptiveSkip || Date.now() - st.scanAt < REMIND_SCAN_EVERY_MIN * 60000)) return;
   if (typeof st.lastStart === "number" && nowMin > st.lastStart) return; // انتهت كل حصص اليوم
-  if (st.scanAt && typeof st.nextDueMin === "number" && nowMin < st.nextDueMin
-      && Date.now() - st.scanAt < REMIND_MAX_STALE_MIN * 60000) return; // لا تذكير مستحق الآن
   const sent = st.sent || {};
+  let sentAfter = sent;
 
   const entries = new Map(); // `${playerId}|${startMin}` -> حصة
   const dropped = new Set();
@@ -1628,7 +1623,6 @@ async function memberSessionReminders() {
   const wantMorning = (e) => !sent[safeKey(`m_${e.playerId}_${e.start}`)];
   const wantBefore = (e) => !sent[safeKey(`r_${e.playerId}_${e.start}`)] && e.start - nowMin <= REMIND_BEFORE_MIN;
   const todo = upcoming.filter((e) => wantMorning(e) || wantBefore(e));
-  const marks = {};
 
   if (todo.length) {
     // 1) parentId للحصص القادمة من الجدول الثابت (من ملف اللاعب)
@@ -1654,6 +1648,7 @@ async function memberSessionReminders() {
     });
 
     // سجّل أولًا ثم أرسل: لا يتكرر الإشعار أبدًا
+    const marks = {};
     const byParentMorning = new Map();
     for (const e of valid) {
       if (wantMorning(e)) {
@@ -1676,6 +1671,7 @@ async function memberSessionReminders() {
       if (e.start <= nowMin) { marks[safeKey(`m_${e.playerId}_${e.start}`)] = 1; marks[safeKey(`r_${e.playerId}_${e.start}`)] = 1; }
     }
     if (Object.keys(marks).length) await stRef.set({ sent: marks }, { merge: true });
+    sentAfter = { ...sent, ...marks };
 
     for (const [parent, list] of byParentMorning) {
       list.sort((a, b) => a.start - b.start);
@@ -1702,13 +1698,11 @@ async function memberSessionReminders() {
     }
     console.log("session reminders — morning:", byParentMorning.size, "before:", before.length);
   }
-  // v86: أقرب موعد "تذكير قبل الحصة" قادم؛ حتى يحين لا داعي لمسح الجدول (إلا الفحص الاحتياطي كل 20 دقيقة)
-  const allSent = { ...sent, ...marks };
-  let nextDueMin = 1e9;
-  for (const e of upcoming) {
-    if (allSent[safeKey(`r_${e.playerId}_${e.start}`)]) continue;
-    const t = e.start - REMIND_BEFORE_MIN;
-    if (t > nowMin && t < nextDueMin) nextDueMin = t;
+  // v85: أقرب وقت (بالدقائق من منتصف الليل) يحين فيه تذكير "قبل الحصة" لحصة لم يُرسل لها
+  let nextDueMin = 24 * 60;
+  for (const e of entries.values()) {
+    if (e.start <= nowMin || sentAfter[safeKey(`r_${e.playerId}_${e.start}`)]) continue;
+    nextDueMin = Math.min(nextDueMin, e.start - REMIND_BEFORE_MIN);
   }
   await stRef.set({ scanAt: Date.now(), lastStart, nextDueMin }, { merge: true });
 }
@@ -1786,7 +1780,6 @@ async function withRetry(job, tries = 3) {
     try { await job(); return null; }
     catch (e) {
       console.error(`${job.name} attempt ${i}/${tries} failed:`, e.message);
-      _runCache.clear(); // المحاولة التالية (والمهام التالية) تقرأ بيانات حديثة
       if (i === tries) return e;
       await new Promise((r) => setTimeout(r, 3000 * i));
     }
@@ -1794,14 +1787,13 @@ async function withRetry(job, tries = 3) {
 }
 
 // وضع الفحص: يقرأ فقط ويطبع تقريرًا، بدون أي تعديل على البيانات ولا إرسال إشعارات
-// v86: يستخدم count (قراءة واحدة لكل 1000 وثيقة) بدل قراءة كل الوثائق
 async function checkMode() {
   console.log("=== وضع الفحص (لا يتم تعديل أي بيانات) ===");
-  const cnt = async (col, f, op, v) => countOf(db.collection(col).where(f, op, v));
+  const cnt = async (col, f, op, v) => (await db.collection(col).where(f, op, v).get()).size;
   const cfg = await db.collection("system_settings").doc("academy_config").get();
   console.log("إعدادات الأكاديمية (academy_config):", cfg.exists ? "موجودة ✅" : "غير موجودة (ستُستخدم القيم الافتراضية) ⚠️");
   console.log("أسرار OneSignal:", process.env.ONESIGNAL_APP_ID && process.env.ONESIGNAL_REST_KEY ? "موجودة ✅" : "ناقصة ⚠️ (لن تصل إشعارات Push، وستظهر داخل التطبيق فقط)");
-  console.log("عدد الأدمن المستلمين للتنبيهات:", await cnt("users", "role", "in", ["admin", "technicalManager"]));
+  console.log("عدد الأدمن المستلمين للتنبيهات:", (await db.collection("users").where("role", "in", ["admin", "technicalManager"]).get()).size);
   console.log("طلبات متجر في طابور البائعين:", await cnt("shop_orders", "fwdState", "==", "active"));
   console.log("طلبات متجر بانتظار السداد:", await cnt("shop_orders", "status", "==", "approvedAwaitingPayment"));
   console.log("حجوزات بانتظار السداد:", await cnt("bookings", "status", "==", "approvedAwaitingPayment"));
@@ -1880,11 +1872,11 @@ async function coachEvaluationPrompts() {
   const st = (await stRef.get()).data() || {};
   // لا فحص إلا عند انتهاء حصة (أو نهاية اليوم) أو كل ساعة كحد أقصى
   if (st.scanAt && Date.now() - st.scanAt < EVAL_RESCAN_MIN * 60000 && typeof st.nextEndMin === "number" && nowMin < st.nextEndMin) return;
-  const cfg = await academyConfig();
+  const cfg = (await db.collection("system_settings").doc("academy_config").get()).data() || {};
   if (cfg.evalMandatory === false) return;
 
   const sent = st.sent || {};
-  const coaches = await coachUsers();
+  const coaches = await db.collection("users").where("role", "==", "coach").get();
   let nextEnd = Infinity;
   const jobs = [];
   for (const u of coaches.docs) {
@@ -1905,7 +1897,7 @@ async function coachEvaluationPrompts() {
     if (!fresh.length) {
       // نهاية اليوم والتقييمات ما زالت ناقصة → تذكير واحد
       if (nowMin >= eodAt && unevaluated.length && !sent[safeKey(`eod_${u.id}`)]) {
-        jobs.push({ uid: u.id, data: u.data(), marks: { [safeKey(`eod_${u.id}`)]: Date.now() }, msg: eodMessage(unevaluated, today) });
+        jobs.push({ uid: u.id, marks: { [safeKey(`eod_${u.id}`)]: Date.now() }, msg: eodMessage(unevaluated, today) });
       }
       continue;
     }
@@ -1913,23 +1905,23 @@ async function coachEvaluationPrompts() {
     for (const s of fresh) marks[safeKey(`p_${s.key}`)] = Date.now();
     if (nowMin >= eodAt) {
       marks[safeKey(`eod_${u.id}`)] = Date.now();
-      jobs.push({ uid: u.id, data: u.data(), marks, msg: eodMessage(unevaluated, today) });
+      jobs.push({ uid: u.id, marks, msg: eodMessage(unevaluated, today) });
       continue;
     }
     const groups = new Map(); // حصة واحدة (نفس الوقت) = إشعار واحد
     for (const s of fresh) { if (!groups.has(s.startMin)) groups.set(s.startMin, []); groups.get(s.startMin).push(s); }
     const list = [...groups.values()];
     if (list.length > 3) {
-      jobs.push({ uid: u.id, data: u.data(), marks, msg: eodMessage(fresh, today, true) });
+      jobs.push({ uid: u.id, marks, msg: eodMessage(fresh, today, true) });
     } else {
-      list.forEach((g, i) => jobs.push({ uid: u.id, data: u.data(), marks: i === 0 ? marks : {}, msg: sessionMessage(g) }));
+      list.forEach((g, i) => jobs.push({ uid: u.id, marks: i === 0 ? marks : {}, msg: sessionMessage(g) }));
     }
   }
   // سجّل أولًا ثم أرسل: لا يتكرر الإشعار أبدًا
   const allMarks = {};
   for (const j of jobs) Object.assign(allMarks, j.marks);
   await stRef.set({ sent: allMarks, scanAt: Date.now(), nextEndMin: Number.isFinite(nextEnd) ? nextEnd : 1e9 }, { merge: true });
-  for (const j of jobs) await notify(j.uid, j.msg, j.data);
+  for (const j of jobs) await notify(j.uid, j.msg);
   console.log("coach evaluation prompts sent:", jobs.length);
 }
 
@@ -1978,9 +1970,9 @@ async function adminApprovalReminder() {
   const slot = APPROVAL_REMIND_HOURS.filter((h) => hour >= h).pop();
   if (slot === undefined) return;
   const target = ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
-  const ref = serverStateRef();
+  const ref = db.collection("system_settings").doc("server_state");
   const key = `${target}|${slot}`;
-  if ((await serverState()).approvalRemindKey === key) return;
+  if (((await ref.get()).data() || {}).approvalRemindKey === key) return;
   // مدربو الغد الذين لديهم لاعبون محجوزون
   const byCoach = new Map();
   (await db.collection("available_slots").where("date", "==", target).get()).forEach((s) => {
@@ -2004,20 +1996,223 @@ async function adminApprovalReminder() {
   console.log("approval reminder sent:", pending.length);
 }
 
+// ===== v85 sheets mirror begin =====
+// مرآة Google Sheets: نسخة مرجعية من البيانات، ورقة لكل قسم في كل شهر، تُحدَّث تلقائياً مرة يومياً (4 ص بتوقيت القاهرة)
+// أو عند طلب الأدمن (system_settings/automation_status.sheetsRequestAt). تُكتب من Firestore إلى الشيت (اتجاه واحد)؛ ما يُعدَّل في الشيت
+// لا يرجع للتطبيق تلقائياً (حمايةً للبيانات). بلا مكتبات جديدة: توقيع JWT بـ crypto وطلبات REST.
+// الإعداد (أسرار مستودع الأتمتة): GOOGLE_SHEETS_SA = محتوى JSON لحساب الخدمة كاملاً، SHEET_ID = معرّف ملف الشيت (وشارك الملف مع بريد حساب الخدمة كمحرّر).
+const SHEETS_TZ_LABEL = "Africa/Cairo";
+async function sheetsToken() {
+  let sa;
+  try { sa = JSON.parse(process.env.GOOGLE_SHEETS_SA || "{}"); } catch (e) { throw new Error("GOOGLE_SHEETS_SA ليس JSON صالحاً"); }
+  if (!sa.client_email || !sa.private_key) throw new Error("GOOGLE_SHEETS_SA ناقص (client_email / private_key)");
+  const now = Math.floor(Date.now() / 1000);
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const unsigned = `${b64({ alg: "RS256", typ: "JWT" })}.${b64({ iss: sa.client_email, scope: "https://www.googleapis.com/auth/spreadsheets", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3300 })}`;
+  const sig = require("crypto").createSign("RSA-SHA256").update(unsigned).sign(sa.private_key).toString("base64url");
+  const r = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `grant_type=${encodeURIComponent("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${unsigned}.${sig}`,
+  });
+  const j = await r.json();
+  if (!j.access_token) throw new Error("sheets token: " + JSON.stringify(j).slice(0, 200));
+  return j.access_token;
+}
+async function sheetsApi(token, method, path, body) {
+  const r = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${process.env.SHEET_ID}${path}`, {
+    method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined,
+  });
+  const t = await r.text();
+  if (!r.ok) throw new Error(`sheets ${method} ${path.slice(0, 50)} ${r.status}: ${t.slice(0, 200)}`);
+  return t ? JSON.parse(t) : {};
+}
+const sheetTitle = (t) => String(t).replace(/[\[\]*?:\/\\]/g, " ").trim().slice(0, 95);
+async function writeTab(token, titles, title, rows) {
+  const name = sheetTitle(title);
+  if (!titles.has(name)) {
+    await sheetsApi(token, "POST", ":batchUpdate", { requests: [{ addSheet: { properties: { title: name, rightToLeft: true, gridProperties: { frozenRowCount: 1 } } } }] });
+    titles.add(name);
+  }
+  await sheetsApi(token, "POST", `/values/${encodeURIComponent(name)}:clear`, {});
+  const CH = 4000;
+  for (let i = 0; i < rows.length; i += CH) {
+    await sheetsApi(token, "PUT", `/values/${encodeURIComponent(name + "!A" + (i + 1))}?valueInputOption=RAW`, { values: rows.slice(i, i + CH) });
+  }
+  return rows.length - 1;
+}
+const sheetTs = (v) => {
+  try {
+    const d = v && typeof v.toDate === "function" ? v.toDate() : (v instanceof Date ? v : null);
+    if (!d) return v == null ? "" : String(v);
+    const c = cairo(d);
+    return `${ymd(c)} ${pad(c.getHours())}:${pad(c.getMinutes())}`;
+  } catch (e) { return ""; }
+};
+const SHEET_DAY_AR = { 1: "الاثنين", 2: "الثلاثاء", 3: "الأربعاء", 4: "الخميس", 5: "الجمعة", 6: "السبت", 7: "الأحد" };
+const sheetDow = (ds) => { const [y, m, d] = ds.split("-").map(Number); return new Date(y, m - 1, d).getDay() || 7; };
+const sheetRaw = (d, skip) => {
+  const o = {};
+  for (const [k, v] of Object.entries(d)) {
+    if (skip.includes(k) || v == null || typeof v === "object" && typeof v.toDate !== "function" && !Array.isArray(v) && Object.keys(v).length === 0) continue;
+    o[k] = v && typeof v.toDate === "function" ? sheetTs(v) : v;
+  }
+  return JSON.stringify(o).slice(0, 900);
+};
+const sheetMonthBounds = (month) => {
+  const [y, m] = month.split("-").map(Number);
+  return { start: new Date(y, m - 1, 1), end: new Date(y, m, 1), last: new Date(y, m, 0).getDate() };
+};
+
+// يبني صفوف شهر واحد (يقرأ: مواعيد الشهر + حجوزاته الشهرية + الحجوزات الأخرى + المدفوعات + طلبات المتجر) ويكتبها
+async function mirrorMonth(token, titles, month) {
+  const { start, end, last } = sheetMonthBounds(month);
+  const slotsSnap = await db.collection("available_slots").where("date", ">=", `${month}-01`).where("date", "<=", `${month}-31`).get();
+  const bookSnap = await db.collection("bookings").where("cycleMonth", "==", month).get();
+  const bookings = new Map(bookSnap.docs.map((d) => [d.id, d.data()]));
+  const blocks = await loadBlocksOnce();
+  const liveStatuses = ["awaitingConfirmation", "pendingReview", "approvedAwaitingPayment", "paymentSubmitted", "confirmed"];
+
+  // ---- جدول المواعيد + ما يحجزه كل حجز فعلياً + التدقيق
+  const slotRows = [["التاريخ", "اليوم", "من", "إلى", "الفرع", "المدرب", "الملعب", "السعة", "المحجوز (عدّاد)", "المدرج فعلياً", "اللاعبون", "معرّفات الحجوزات", "النوع", "مفتوح", "مجمّد", "معرّف الموعد"]];
+  const held = new Map();           // bookingId -> Set("date|min|branch")
+  const excused = new Set();
+  const audit = [["النوع", "الموعد / الحجز", "التفاصيل"]];
+  const orphanCand = new Map();
+  const slotDocs = slotsSnap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => `${a.date}${timeMin(a.startTime)}`.localeCompare(`${b.date}${timeMin(b.startTime)}`));
+  for (const m of slotDocs) {
+    const players = (m.bookedPlayers || []).filter(Boolean);
+    const listed = seatsListed(players);
+    const cap = Number(m.capacity) || 1;
+    const counted = Number(m.bookedCount) || 0;
+    slotRows.push([m.date, SHEET_DAY_AR[sheetDow(m.date)] || "", m.startTime || "", m.endTime || "", m.branch || "sixth", m.coachName || "", m.court || "", cap, counted, listed,
+      players.map((p) => p.playerName || "").join(" | "), players.map((p) => p.bookingId || "").join(" | "), m.bookingType || "", m.isOpen === false ? "لا" : "نعم", m.frozen ? "نعم" : "", m.id]);
+    const label = `${m.date} ${m.startTime || ""} ${m.coachName || ""}${m.court ? " " + m.court : ""}`;
+    const seen = {};
+    for (const p of players) { const k = p.bookingId ? `b:${p.bookingId}` : `p:${p.playerId}|${p.category}`; seen[k] = (seen[k] || 0) + 1; }
+    const dups = Object.entries(seen).filter(([, n]) => n > 1);
+    if (dups.length) audit.push(["اسم مكرر في موعد", label, dups.map(([k, n]) => `${k} ×${n}`).join("، ")]);
+    const uniqueSeats = seatsListed(players.filter((p, i) => players.findIndex((q) => (q.bookingId ? q.bookingId === p.bookingId : q.playerId === p.playerId && q.category === p.category)) === i));
+    if (uniqueSeats > cap) audit.push(["أكثر من السعة (حجز فوق حجز)", label, `${players.map((p) => p.playerName).join("، ")} — السعة ${cap}`]);
+    if (players.length && counted !== listed && !dups.length) audit.push(["العدّاد لا يطابق الأسماء", label, `العدّاد ${counted} والمدرج ${listed}`]);
+    if (!players.length && counted > 0) audit.push(["عدّاد بلا أسماء", label, `العدّاد ${counted}`]);
+    if (m.freedForDaily === true) excused.add(`${m.date}|${timeMin(m.startTime)}|${m.branch || "sixth"}`);
+    for (const p of players) {
+      if (!p.bookingId) continue;
+      if (!held.has(p.bookingId)) held.set(p.bookingId, new Set());
+      held.get(p.bookingId).add(`${m.date}|${timeMin(m.startTime)}|${m.branch || "sixth"}`);
+      if (p.category === "monthly") {
+        const b = bookings.get(p.bookingId);
+        if (!b || !liveStatuses.includes(b.status)) { if (!orphanCand.has(p.bookingId)) orphanCand.set(p.bookingId, []); orphanCand.get(p.bookingId).push(label); }
+      }
+    }
+  }
+  for (const [bid, where] of orphanCand) {
+    const b = (await db.collection("bookings").doc(bid).get()).data();
+    if (b && liveStatuses.includes(b.status)) continue;
+    audit.push(["محجوز بحجز ملغى/محذوف", `${b ? (b.playerName || "") + " • " + b.status : "حجز محذوف"} (${bid})`, `${where.length} موعد: ${where.slice(0, 3).join("، ")}`]);
+  }
+
+  // ---- الحجز الشهري: صف لكل موعد أسبوعي + الأسابيع المحجوزة فعلياً مقابل المتوقعة
+  const today = ymd(cairo());
+  const monthlyRows = [["معرّف الحجز", "اللاعب", "الرياضة", "البرنامج", "الحالة", "الشهر", "رقم الموعد", "اليوم", "من", "إلى", "الفرع", "المدرب", "الملعب", "أسابيع محجوزة فعلياً", "أسابيع متوقعة", "المبلغ", "وليّ الأمر", "أُنشئ"]];
+  for (const [id, b] of bookings) {
+    if (b.category !== "monthly") continue;
+    const sels = cycleSelections(b);
+    const heldSet = held.get(id) || new Set();
+    const missing = [];
+    let pastMissing = 0;
+    sels.forEach((s, i) => {
+      const dow = Number(s.dayOfWeek) || (s.firstDate && s.firstDate.toDate ? (cairo(s.firstDate.toDate()).getDay() || 7) : 0);
+      const branch = s.branch || b.branch || "sixth";
+      const from = s.firstDate && s.firstDate.toDate ? ymd(cairo(s.firstDate.toDate())) : `${month}-01`;
+      let exp = 0, got = 0;
+      for (const date of weekdayDatesInMonth(month, dow, from < `${month}-01` ? `${month}-01` : from)) {
+        if (closedForMonthly(blocks, branch, date, s.startTime)) continue;
+        exp++;
+        const key = `${date}|${timeMin(s.startTime)}|${branch}`;
+        if (heldSet.has(key)) got++;
+        else if (!excused.has(key)) { if (date < today) pastMissing++; else missing.push(date); }
+      }
+      monthlyRows.push([id, b.playerName || "", b.sport || "", b.programName || "", b.status || "", month, i + 1, SHEET_DAY_AR[dow] || "", s.startTime || "", s.endTime || "", branch, s.coachName || "", s.court || "", got, exp,
+        b.amount ?? b.suggestedAmount ?? "", b.parentId || "", sheetTs(b.createdAt)]);
+    });
+    if ((b.status === "confirmed" || b.status === "paymentSubmitted") && (missing.length || pastMissing)) {
+      audit.push(["حجز مدفوع ينقصه أسابيع", `${b.playerName || ""} • ${b.programName || ""} (${id})`, `ينقصه ${missing.length} أسبوع قادم (${missing.slice(0, 4).join("، ")})${pastMissing ? ` و${pastMissing} مضى` : ""}`]);
+    }
+  }
+
+  // ---- الحجوزات الأخرى (غير الشهرية) المنشأة في الشهر، والمدفوعات (الخزينة)، وطلبات المتجر
+  const byCreated = async (col) => (await db.collection(col).where("createdAt", ">=", start).where("createdAt", "<", end).get()).docs;
+  const others = (await byCreated("bookings")).filter((d) => d.data().category !== "monthly");
+  const otherRows = [["معرّف الحجز", "النوع", "الحالة", "اللاعب", "الرياضة", "الفرع", "المبلغ", "أُنشئ", "باقي الحقول"]];
+  for (const d of others) { const b = d.data(); otherRows.push([d.id, b.category || b.type || "", b.status || "", b.playerName || "", b.sport || "", b.branch || "", b.amount ?? "", sheetTs(b.createdAt), sheetRaw(b, ["playerName", "sport", "branch", "amount", "createdAt", "status", "category", "selections"])]); }
+  const payRows = [["معرّف", "التاريخ", "اللاعب / المشتري", "القسم", "المبلغ", "الطريقة", "الحالة", "حجز / طلب", "ملاحظات"]];
+  for (const d of await byCreated("payments")) { const p = d.data(); payRows.push([d.id, sheetTs(p.createdAt), p.playerName || "", p.sport || "", p.amount ?? "", p.method || "", p.status || "", p.bookingId || p.orderId || "", p.notes || ""]); }
+  const shopRows = [["معرّف الطلب", "التاريخ", "الحالة", "المشتري", "المبلغ", "باقي الحقول"]];
+  for (const d of await byCreated("shop_orders")) { const o = d.data(); shopRows.push([d.id, sheetTs(o.createdAt), o.status || "", o.buyerName || "", o.amount ?? "", sheetRaw(o, ["createdAt", "status", "buyerName", "amount"])]); }
+
+  const out = {};
+  out[`حجز شهري ${month}`] = await writeTab(token, titles, `حجز شهري ${month}`, monthlyRows);
+  out[`جدول المواعيد ${month}`] = await writeTab(token, titles, `جدول المواعيد ${month}`, slotRows);
+  out[`تدقيق ${month}`] = await writeTab(token, titles, `تدقيق ${month}`, audit.length > 1 ? audit : [["النوع", "الموعد / الحجز", "التفاصيل"], ["لا توجد تعارضات", "", ""]]);
+  out[`حجوزات أخرى ${month}`] = await writeTab(token, titles, `حجوزات أخرى ${month}`, otherRows);
+  out[`الخزينة ${month}`] = await writeTab(token, titles, `الخزينة ${month}`, payRows);
+  out[`المتجر ${month}`] = await writeTab(token, titles, `المتجر ${month}`, shopRows);
+  out.__audit = audit.length - 1;
+  out.__reads = slotsSnap.size + bookSnap.size + others.length + payRows.length + shopRows.length;
+  return out;
+}
+
+// أوراق ثابتة (غير شهرية): تُحدَّث أسبوعياً فقط لتوفير القراءات
+async function mirrorStatic(token, titles) {
+  const out = {};
+  const cols = [
+    ["اللاعبون", "players", ["معرّف", "الاسم", "المستوى", "وليّ الأمر", "أُنشئ"], (id, d) => [id, d.name || d.fullName || "", d.level || "", d.parentId || "", sheetTs(d.createdAt)]],
+    ["البرامج", "programs", ["معرّف", "الاسم", "الرياضة", "مرات أسبوعياً", "مدة الجلسة", "السعر", "إضافي", "مفعّل"], (id, d) => [id, d.name || "", d.sport || "", d.sessionsPerWeek ?? "", d.sessionDurationMinutes ?? "", d.price ?? "", d.isExtra ? "نعم" : "", d.isActive === false ? "لا" : "نعم"]],
+    ["الإغلاقات", "blocked_dates", ["معرّف", "النطاق", "التاريخ/الشهر", "اليوم", "الفرع", "ينطبق على", "أوقات", "العرض"], (id, d) => [id, d.scope || "", d.date || d.month || "", d.weekday ?? "", d.branch || "", d.appliesTo || "", (d.blockedTimes || []).join("، "), d.display || ""]],
+    ["منتجات المتجر", "shop_products", ["معرّف", "الاسم", "الحالة", "المخزون", "باقي الحقول"], (id, d) => [id, d.name || d.title || "", d.status || "", d.stock ?? "", sheetRaw(d, ["name", "title", "status", "stock"])]],
+  ];
+  for (const [title, col, head, row] of cols) {
+    const snap = await db.collection(col).get();
+    out[title] = await writeTab(token, titles, title, [head, ...snap.docs.map((d) => row(d.id, d.data()))]);
+  }
+  return out;
+}
+
+async function sheetsMirror() {
+  if (!process.env.SHEET_ID || !process.env.GOOGLE_SHEETS_SA) return;
+  const token = await sheetsToken();
+  const meta = await sheetsApi(token, "GET", "?fields=sheets.properties.title");
+  const titles = new Set((meta.sheets || []).map((s) => s.properties.title));
+  const now = cairo();
+  const cur = ym(now);
+  const next = ym(new Date(now.getFullYear(), now.getMonth() + 1, 1));
+  const stRef = db.collection("system_settings").doc("server_state");
+  const st = (await stRef.get()).data() || {};
+  const summary = {};
+  for (const month of [cur, next]) Object.assign(summary, await mirrorMonth(token, titles, month));
+  if (!st.sheetsStaticAt || Date.now() - st.sheetsStaticAt > 7 * 24 * 3600 * 1000) {
+    Object.assign(summary, await mirrorStatic(token, titles));
+    await stRef.set({ sheetsStaticAt: Date.now() }, { merge: true });
+  }
+  await db.collection("system_settings").doc("automation_status").set({
+    sheetsLastAt: FieldValue.serverTimestamp(), sheetsLastOk: true, sheetsAudit: summary.__audit || 0,
+    sheetsUrl: `https://docs.google.com/spreadsheets/d/${process.env.SHEET_ID}`,
+  }, { merge: true });
+  console.log("sheets mirrored:", JSON.stringify(summary).slice(0, 300), SHEETS_TZ_LABEL);
+}
+// ===== v85 sheets mirror end =====
+
 // ---------- 12) فريق كل مدرب (coach_players) ----------
 // القواعد صارت تحجب عن المدرب غير الأيام المعتمدة، فلم يعد التطبيق يقدر على حساب قائمة لاعبيه من كل الحصص.
-// نحسبها هنا من حصص آخر 60 يومًا وما بعدها.
-// v86: مرة واحدة يوميًا (كانت مرتين) وبعد تجدد حصة Firestore (منتصف ليل كاليفورنيا = 10 ص بتوقيت القاهرة)،
-// لأنها أثقل مهمة (تقرأ حصص شهرين كاملين).
-const TEAM_SYNC_FROM_HOUR = 10;
+// نحسبها هنا من حصص آخر 60 يومًا وما بعدها (مرتين يوميًا تقريبًا لتوفير القراءات).
+const TEAM_SYNC_EVERY_MS = 24 * 3600 * 1000; // v85: مرة يومياً (كانت مرتين: يقرأ حصص 60 يوماً كل مرة)
 async function syncCoachTeams() {
-  const now = cairo();
-  if (now.getHours() < TEAM_SYNC_FROM_HOUR) return;
-  const today = ymd(now);
-  const ref = serverStateRef();
-  if ((await serverState()).teamSyncDay === today) return;
-  await ref.set({ teamSyncDay: today, teamSyncAt: Date.now() }, { merge: true });
-  const from = ymd(new Date(now.getTime() - 60 * 24 * 3600 * 1000));
+  const ref = db.collection("system_settings").doc("server_state");
+  const st = (await ref.get()).data() || {};
+  if (st.teamSyncAt && Date.now() - st.teamSyncAt < TEAM_SYNC_EVERY_MS) return;
+  await ref.set({ teamSyncAt: Date.now() }, { merge: true });
+  const from = ymd(new Date(cairo().getTime() - 60 * 24 * 3600 * 1000));
   const byCoach = new Map();
   (await db.collection("available_slots").where("date", ">=", from).get()).forEach((s) => {
     const d = s.data();
@@ -2026,7 +2221,7 @@ async function syncCoachTeams() {
     if (!byCoach.has(key)) byCoach.set(key, new Set());
     for (const p of d.bookedPlayers || []) if (p && p.playerId) byCoach.get(key).add(String(p.playerId));
   });
-  const coaches = await coachUsers();
+  const coaches = await db.collection("users").where("role", "==", "coach").get();
   let changed = 0;
   for (const u of coaches.docs) {
     const coachDocId = u.data().coachDocId;
@@ -2041,18 +2236,51 @@ async function syncCoachTeams() {
   console.log("coach teams synced:", changed);
 }
 
+// v85: الحد الأدنى بين تشغيلين لكل مهمة (بالدقائق). الوسيط يوقظ السكربت كل 5 دقائق، لكن أغلب المهام لا تحتاج هذه الدقة،
+// وكل تشغيل يقرأ مستندات Firestore (حصة مجانية 50 ألف قراءة يومياً مشتركة مع التطبيق). ليلاً (12 م – 6 ص) تُضاعَف ×3.
+const JOB_EVERY_MIN = {
+  purgeDeletedAuthUsers: 360, auditAuthUsers: 720, deleteUnpaidShopOrders: 15, expireUnpaidBookings: 10,
+  processPenalties: 15, processMonthlyOverdue: 30, runMonthlyCycle: 10, coachDailyNotice: 15, adminApprovalReminder: 30,
+};
+
 (async () => {
   if (process.env.MODE === "check") { await checkMode(); return; }
   const jobs = [purgeDeletedAuthUsers, auditAuthUsers, sweepVendorQueue, deleteUnpaidShopOrders, expireUnpaidBookings, processPenalties, processMonthlyOverdue, runMonthlyCycle, sweepReplacements, coachDailyNotice, memberSessionReminders, coachEvaluationPrompts, adminApprovalReminder, syncCoachTeams];
   const failed = [];
+  const statusRef = db.collection("system_settings").doc("automation_status");
+  let jobLast = {};
+  try { jobLast = ((await statusRef.get()).data() || {}).jobLast || {}; } catch (e) { jobLast = {}; }
+  const nowMs = Date.now();
+  const nightMult = cairo().getHours() < 6 ? 3 : 1;
+  const ran = [];
+  // v85: مرآة Google Sheets: يومياً بعد 4 ص بتوقيت القاهرة، أو فوراً عند طلب الأدمن
+  if (process.env.SHEET_ID && process.env.GOOGLE_SHEETS_SA) {
+    let reqAt = 0;
+    try { const q = ((await statusRef.get()).data() || {}).sheetsRequestAt; reqAt = q && q.toMillis ? q.toMillis() : 0; } catch (e) {}
+    const lastMirror = Number(jobLast.sheetsMirror || 0);
+    const due = (cairo().getHours() >= 4 && nowMs - lastMirror > 23 * 3600 * 1000) || reqAt > lastMirror;
+    if (due) {
+      const err = await withRetry(sheetsMirror);
+      if (err) {
+        // لا يُحسب فشل المرآة فشلاً للأتمتة (لا يُلوّن التشغيل بالأحمر ولا يُنذر الأدمن): يُسجَّل في automation_status فقط
+        console.error("sheetsMirror failed:", err.message);
+        try { await statusRef.set({ sheetsLastOk: false, sheetsLastError: String(err.message).slice(0, 300) }, { merge: true }); } catch (e) {}
+        jobLast.sheetsMirror = nowMs - 20 * 3600 * 1000; // أعد المحاولة بعد ~3 ساعات لا كل 5 دقائق
+      } else jobLast.sheetsMirror = nowMs;
+    }
+  }
   for (const job of jobs) {
+    const base = JOB_EVERY_MIN[job.name] || 0;
+    const every = base * 60000 * (base >= 10 ? nightMult : 1);
+    if (every && nowMs - Number(jobLast[job.name] || 0) < every - 60000) continue; // لم يحن موعدها بعد
     const err = await withRetry(job);
     if (err) failed.push(`${job.name}: ${err.message}`.slice(0, 200));
+    else if (every) { jobLast[job.name] = nowMs; ran.push(job.name); }
   }
   // نبض التشغيل: تقدر تراجع system_settings/automation_status لتتأكد أن السكربت يعمل
   try {
     await db.collection("system_settings").doc("automation_status").set({
-      lastRunAt: FieldValue.serverTimestamp(), ok: failed.length === 0, failedJobs: failed,
+      lastRunAt: FieldValue.serverTimestamp(), ok: failed.length === 0, failedJobs: failed, jobLast,
       ...(failed.length === 0 ? { lastSuccessAt: FieldValue.serverTimestamp() } : {}),
     }, { merge: true });
   } catch (e) { console.error("heartbeat failed:", e.message); }

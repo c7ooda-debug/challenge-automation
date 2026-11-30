@@ -628,6 +628,8 @@ async function reserveOrCreateSlot(p) {
     if ((d.data().bookedPlayers || []).some((x) => x && x.bookingId === p.bookingId)) return d.id; // محجوز لنفس الحجز
   }
   const mine = all.filter((d) => sameCoachSlot(d.data(), p.coachId, p.coachName));
+  // v86: أسبوع اعتذر عنه العضو (حُرِّر للحجز اليومي) لا نعيد حجزه له عند الاستكمال التلقائي
+  if (p.skipFreed && mine.some((d) => d.data().freedForDaily === true)) return null;
   if (!mine.length) {
     const sw = swapFor(await activeSwapRules(), p.coachId, p.date, p.branch);
     const ref = db.collection("available_slots").doc(autoSlotId({ branch: p.branch, date: p.date, startTime: p.startTime, coachKey: p.coachId || p.coachName || "", court: p.court ?? "" }));
@@ -842,9 +844,9 @@ async function holdAllWeeks({ b, bookingId, month, selections }) {
           date, startTime: s.startTime || "", endTime: s.endTime || "",
           sport: b.sport || "Squash", bookingType: b.type || "program", branch,
           coachId: s.coachId, coachName: s.coachName, court: s.court,
-          playerId: b.playerId, playerName: b.playerName, bookingId,
+          playerId: b.playerId, playerName: b.playerName, bookingId, skipFreed: true,
         });
-        if (!anchorId) { anchorId = id; anchorDate = date; }
+        if (id && !anchorId) { anchorId = id; anchorDate = date; }
       } catch (e) {
         problems.push({ date, startTime: s.startTime, coachName: s.coachName ?? "", reason: String(e.message) === "slot-full" ? "full" : "error", heldBy: [] });
       }
@@ -1431,7 +1433,7 @@ async function applyDecision(doc) {
     const ss = await tx.get(slotRef);
     if (!ss.exists) return "taken";
     const sd = ss.data();
-    const cap = Number(sd.capacity ?? 1), booked = Number(sd.bookedCount ?? 0);
+    const cap = Number(sd.capacity ?? 1), booked = occupiedSeats(sd);
     if (sd.isOpen === false || booked >= cap) return "taken";
     const players = [...(sd.bookedPlayers || []), { playerId: cPlayer, playerName: cName, bookingId }];
     tx.update(slotRef, {
@@ -1527,13 +1529,23 @@ async function coachDailyNotice() {
     (await db.collection("daily_overrides").where("coachDocId", "==", coachDocId).where("date", "==", today).get()).forEach((o) => {
       const d = o.data();
       if (["excuse", "cancel", "move", "replace"].includes(d.type)) { dropped.add(`${d.playerId}|${d.startTime}`); changes++; }
-      if (d.type === "replace" && d.inPlayerName) extra.push({ start: d.startTime, player: d.inPlayerName });
+      if (d.type === "replace" && d.inPlayerName) extra.push({ start: d.startTime, player: d.inPlayerName, playerId: String(d.inPlayerId || "") });
     });
     (await db.collection("daily_overrides").where("toCoachDocId", "==", coachDocId).where("toDate", "==", today).get()).forEach((o) => {
       const d = o.data();
-      if (["move", "add"].includes(d.type)) { extra.push({ start: d.toStartTime || d.startTime, player: d.playerName }); changes++; }
+      if (["move", "add"].includes(d.type)) { extra.push({ start: d.toStartTime || d.startTime, player: d.playerName, playerId: String(d.playerId || "") }); changes++; }
     });
-    const active = [...lines.filter((l) => !dropped.has(`${l.playerId}|${l.start}`)), ...extra]
+    // v86: بديل حجز مقعداً حقيقياً في الموعد وله أيضاً تعديل "إضافة" ليوم واحد: يُحسب مرة واحدة لا مرتين
+    const base = lines.filter((l) => !dropped.has(`${l.playerId}|${l.start}`));
+    const have = new Set(base.map((l) => `${l.playerId}|${minutesOf(l.start)}`));
+    const extraOnce = [], seenExtra = new Set();
+    for (const e of extra) {
+      const k = `${e.playerId || e.player}|${minutesOf(e.start)}`;
+      if (have.has(k) || seenExtra.has(k)) continue;
+      seenExtra.add(k);
+      extraOnce.push(e);
+    }
+    const active = [...base, ...extraOnce]
       .sort((a, b) => minutesOf(a.start) - minutesOf(b.start));
     await ref.update({ coachNoticeDone: FieldValue.arrayUnion(u.id) }); // نعلّم هذا المدرب فقط قبل الإرسال
     if (!active.length) continue;
@@ -2105,6 +2117,18 @@ async function mirrorMonth(token, titles, month) {
         if (!b || !liveStatuses.includes(b.status)) { if (!orphanCand.has(p.bookingId)) orphanCand.set(p.bookingId, []); orphanCand.get(p.bookingId).push(label); }
       }
     }
+  }
+  // v86: الموعد نفسه في مستندين (كل منهما بلاعب) يبدو موعداً بعضوين
+  const slotGroups = new Map();
+  for (const m of slotDocs) {
+    const k = `${m.branch || "sixth"}|${m.date}|${timeMin(m.startTime)}|${m.origCoachId || m.coachId || m.coachName || ""}|${m.court || ""}`;
+    if (!slotGroups.has(k)) slotGroups.set(k, []);
+    slotGroups.get(k).push(m);
+  }
+  for (const grp of slotGroups.values()) {
+    if (grp.length < 2) continue;
+    const names = grp.flatMap((m) => (m.bookedPlayers || []).map((p) => p && p.playerName).filter(Boolean));
+    audit.push(["مستندان لنفس الموعد", `${grp[0].date} ${grp[0].startTime || ""} ${grp[0].coachName || ""}`, `${grp.length} مستندات${names.length ? ": " + names.join("، ") : ""}`]);
   }
   for (const [bid, where] of orphanCand) {
     const b = (await db.collection("bookings").doc(bid).get()).data();

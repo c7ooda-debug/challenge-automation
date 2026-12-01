@@ -356,6 +356,37 @@ async function releaseAllSlots(b, bookingId) {
   }
 }
 
+// v87: the payment deadline (ms since epoch) of an approved, unpaid booking. ONE rule shared with the app (AcademyConfig.payDeadlineFor):
+//  - single session / court / table: approval + payMinutesTraining / payMinutesCourt
+//  - monthly subscription of the CURRENT month: approval + payMinutesMonthlyMid
+//  - monthly subscription of a LATER month: the end of the cycle's payment-deadline day. One approved AFTER that day used to get a
+//    deadline already in the past (the countdown said "expired" at once and no job ever cancelled it): it now gets the standard
+//    monthly window from its approval instead.
+function payDeadlineMs(b, raw) {
+  if (!b.approvedAt || typeof b.approvedAt.toMillis !== "function") return null;
+  const clamp = (v, def) => (typeof v === "number" ? Math.min(Math.max(Math.round(v), 5), 10080) : def);
+  const dayCfg = (v, f) => {
+    const n = typeof v === "number" ? Math.trunc(v) : parseInt(v, 10);
+    return Number.isNaN(n) ? f : Math.min(Math.max(n, 1), 28);
+  };
+  const febShift = typeof raw.februaryShiftDays === "number" ? Math.min(Math.max(Math.trunc(raw.februaryShiftDays), 0), 10) : 3;
+  const monthlyMid = clamp(raw.payMinutesMonthlyMid, 240);
+  const c = cairo();
+  const curMonth = `${c.getFullYear()}-${pad(c.getMonth() + 1)}`;
+  const at = b.approvedAt.toMillis();
+  if (b.category !== "monthly") {
+    const mins = String(b.type || "") === "courtBooking" ? clamp(raw.payMinutesCourt, 60) : clamp(raw.payMinutesTraining, 60);
+    return at + mins * 60000;
+  }
+  if (b.cycleMonth === curMonth) return at + monthlyMid * 60000;
+  const m = /^(\d{4})-(\d{2})$/.exec(String(b.cycleMonth || ""));
+  if (!m) return null;
+  const prev = new Date(+m[1], +m[2] - 2, 15); // the month BEFORE the booked month: the deadline falls in it
+  const day = Math.min(Math.max(dayCfg(raw.paymentDeadlineDay, 28) - (prev.getMonth() === 1 ? febShift : 0), 1), 28);
+  const cycleEnd = cairoMidnight(new Date(prev.getFullYear(), prev.getMonth(), day + 1)).getTime() - 1000;
+  return at > cycleEnd ? at + monthlyMid * 60000 : cycleEnd;
+}
+
 async function expireUnpaidBookings() {
   const cfg = (await db.collection("system_settings").doc("academy_config").get()).data() || {};
   const clamp = (v, def) => (typeof v === "number" ? Math.min(Math.max(Math.round(v), 5), 10080) : def);
@@ -365,10 +396,53 @@ async function expireUnpaidBookings() {
   const c = cairo();
   const curMonth = `${c.getFullYear()}-${pad(c.getMonth() + 1)}`;
 
+  // the reminder window (half of it) only exists for bookings that have a short window
   const windowMin = (b) => {
     if (b.category === "monthly") return b.cycleMonth === curMonth ? monthlyMid : null;
     return String(b.type || "") === "courtBooking" ? court : training;
   };
+
+  // v87: cancels one unpaid booking whose deadline passed. The status change is claimed in a transaction (the app on several devices
+  // runs the same rule), the seats are released, and only then is the "release pending" flag cleared: if the release fails
+  // (quota, network) the flag stays and the next run retries it, instead of leaving a cancelled booking holding its seats for ever.
+  const cancelUnpaid = async (doc, b, kind, reason, body) => {
+    const ok = await db.runTransaction(async (tx) => {
+      const cur = (await tx.get(doc.ref)).data();
+      if (!cur || cur.status !== "approvedAwaitingPayment") return false;
+      tx.update(doc.ref, {
+        status: "cancelled", cancelledAt: FieldValue.serverTimestamp(),
+        cancellationReason: reason, cancellationKind: kind, penaltyApplied: false, slotsReleasePending: true,
+      });
+      return true;
+    });
+    if (!ok) return false;
+    await releaseAllSlots(b, doc.id);
+    // v81: الحجز الشهري غير المؤكد (لم يُسدَّد) على موعد معلَّم «بقرار الإدارة» يبقى محجوزًا حتى تقرر الإدارة
+    if (b.category === "monthly") { try { await holdManualSlots(b, b.cycleMonth || ""); } catch (e) { console.log("holdManualSlots failed", doc.id, e.message); } }
+    await notify(String(b.parentId || ""), { title: "❌ تم إلغاء حجزك", body, type: "cancellation", relatedId: doc.id });
+    await doc.ref.update({ slotsReleasePending: FieldValue.delete(), cancelNotified: true });
+    return true;
+  };
+
+  // v87: bookings cancelled earlier whose seats could not be released (flag left by a failed release): retry them
+  let retried = 0;
+  try {
+    const pend = await db.collection("bookings").where("slotsReleasePending", "==", true).limit(25).get();
+    for (const d of pend.docs) {
+      const pb = d.data();
+      try {
+        await releaseAllSlots(pb, d.id);
+        if (pb.cancelNotified !== true) {
+          await notify(String(pb.parentId || ""), {
+            title: "❌ تم إلغاء حجزك", body: `تم إلغاء حجز ${pb.sport || ""} لعدم السداد خلال المهلة المحددة.`,
+            type: "cancellation", relatedId: d.id,
+          });
+        }
+        await d.ref.update({ slotsReleasePending: FieldValue.delete(), cancelNotified: true });
+        retried++;
+      } catch (e) { console.log("release retry failed", d.id, e.message); }
+    }
+  } catch (e) { console.log("release retry query failed:", e.message); }
 
   const snap = await db.collection("bookings").where("status", "==", "approvedAwaitingPayment").get();
   let cancelled = 0, reminded = 0;
@@ -402,31 +476,18 @@ async function expireUnpaidBookings() {
       continue;
     }
     if (!b.approvedAt) continue;
+    const deadline = payDeadlineMs(b, cfg);
+    if (deadline == null) continue;
     const win = windowMin(b);
-    if (win == null) continue;
-    const elapsed = (Date.now() - b.approvedAt.toMillis()) / 60000;
 
-    if (elapsed >= win) {
-      const ok = await db.runTransaction(async (tx) => {
-        const cur = (await tx.get(doc.ref)).data();
-        if (!cur || cur.status !== "approvedAwaitingPayment") return false;
-        tx.update(doc.ref, {
-          status: "cancelled", cancelledAt: FieldValue.serverTimestamp(),
-          cancellationReason: "لم يتم السداد خلال المهلة المحددة بعد الموافقة",
-          cancellationKind: "unpaid_timeout", penaltyApplied: false,
-        });
-        return true;
-      });
-      if (!ok) continue;
-      await releaseAllSlots(b, doc.id);
-      // v81: الحجز الشهري غير المؤكد (لم يُسدَّد) على موعد معلَّم «بقرار الإدارة» يبقى محجوزًا حتى تقرر الإدارة
-      if (b.category === "monthly") { try { await holdManualSlots(b, b.cycleMonth || ""); } catch (e) { console.log("holdManualSlots failed", doc.id, e.message); } }
-      cancelled++;
-      await notify(parent, {
-        title: "❌ تم إلغاء حجزك", body: `تم إلغاء حجز ${b.sport || ""} لعدم السداد خلال المهلة المحددة.`,
-        type: "cancellation", relatedId: doc.id,
-      });
-    } else if (elapsed * 2 >= win && b.paymentReminderSent !== true) {
+    if (Date.now() >= deadline) {
+      // a subscription for a later month is cancelled by the cycle rule (no strike); everything else by the usual unpaid timeout
+      const later = b.category === "monthly" && b.cycleMonth !== curMonth;
+      const done = await cancelUnpaid(
+        doc, b, later ? "monthly_cycle_timeout" : "unpaid_timeout", "لم يتم السداد خلال المهلة المحددة بعد الموافقة",
+        later ? `تم إلغاء حجزك الشهري (${b.sport || ""}) لعدم السداد خلال المهلة المحددة.` : `تم إلغاء حجز ${b.sport || ""} لعدم السداد خلال المهلة المحددة.`);
+      if (done) cancelled++;
+    } else if (win != null && ((Date.now() - b.approvedAt.toMillis()) / 60000) * 2 >= win && b.paymentReminderSent !== true) {
       await doc.ref.update({ paymentReminderSent: true });
       reminded++;
       await notify(parent, {
@@ -436,7 +497,7 @@ async function expireUnpaidBookings() {
       });
     }
   }
-  console.log("bookings cancelled:", cancelled, "reminders:", reminded);
+  console.log("bookings cancelled:", cancelled, "reminders:", reminded, "seat releases retried:", retried);
 }
 
 
@@ -1108,6 +1169,9 @@ async function runMonthlyCycle() {
     for (const st of ["approvedAwaitingPayment"]) {
       const snap = await db.collection("bookings").where("status", "==", st).where("category", "==", "monthly").get();
       for (const doc of snap.docs) {
+        // v87: a booking approved after the cycle deadline has its own (later) deadline: expireUnpaidBookings cancels it then
+        const dl = payDeadlineMs(doc.data(), raw);
+        if (dl != null && Date.now() < dl) continue;
         const cur = await cancelIfStatus(doc.ref, [st], `لم يتم استكمال السداد قبل نهاية يوم ${payDeadline}`);
         if (!cur) continue;
         n++;
@@ -2052,6 +2116,23 @@ async function writeTab(token, titles, title, rows) {
   }
   return rows.length - 1;
 }
+// v87: writes many small tabs with 3 API calls in total (one batchUpdate for the missing tabs, one clear, one values update):
+// the Sheets API allows about 60 write requests a minute, and the per-coach sheets would need 3 calls EACH.
+async function writeTabsBatch(token, titles, tabs) {
+  const named = tabs.map((t) => ({ name: sheetTitle(t.title), rows: t.rows }));
+  if (!named.length) return 0;
+  const missing = [...new Set(named.map((t) => t.name))].filter((n) => !titles.has(n));
+  if (missing.length) {
+    await sheetsApi(token, "POST", ":batchUpdate", {
+      requests: missing.map((name) => ({ addSheet: { properties: { title: name, rightToLeft: true, gridProperties: { frozenRowCount: 1 } } } })),
+    });
+    missing.forEach((n) => titles.add(n));
+  }
+  const q = (n) => `'${n.replace(/'/g, "''")}'`;
+  await sheetsApi(token, "POST", "/values:batchClear", { ranges: named.map((t) => q(t.name)) });
+  await sheetsApi(token, "POST", "/values:batchUpdate", { valueInputOption: "RAW", data: named.map((t) => ({ range: `${q(t.name)}!A1`, values: t.rows })) });
+  return named.length;
+}
 const sheetTs = (v) => {
   try {
     const d = v && typeof v.toDate === "function" ? v.toDate() : (v instanceof Date ? v : null);
@@ -2170,8 +2251,61 @@ async function mirrorMonth(token, titles, month) {
   const others = (await byCreated("bookings")).filter((d) => d.data().category !== "monthly");
   const otherRows = [["معرّف الحجز", "النوع", "الحالة", "اللاعب", "الرياضة", "الفرع", "المبلغ", "أُنشئ", "باقي الحقول"]];
   for (const d of others) { const b = d.data(); otherRows.push([d.id, b.category || b.type || "", b.status || "", b.playerName || "", b.sport || "", b.branch || "", b.amount ?? "", sheetTs(b.createdAt), sheetRaw(b, ["playerName", "sport", "branch", "amount", "createdAt", "status", "category", "selections"])]); }
-  const payRows = [["معرّف", "التاريخ", "اللاعب / المشتري", "القسم", "المبلغ", "الطريقة", "الحالة", "حجز / طلب", "ملاحظات"]];
-  for (const d of await byCreated("payments")) { const p = d.data(); payRows.push([d.id, sheetTs(p.createdAt), p.playerName || "", p.sport || "", p.amount ?? "", p.method || "", p.status || "", p.bookingId || p.orderId || "", p.notes || ""]); }
+  const payRows = [["معرّف", "التاريخ", "اللاعب / المشتري", "القسم", "المبلغ", "الطريقة", "الحالة", "حجز / طلب", "ملاحظات", "شهر الإيراد"]];
+  for (const d of await byCreated("payments")) { const p = d.data(); payRows.push([d.id, sheetTs(p.createdAt), p.playerName || "", p.sport || "", p.amount ?? "", p.method || "", p.status || "", p.bookingId || p.orderId || "", p.notes || "", p.forMonth || ""]); }
+  // v87: إيراد حجوزات هذا الشهر (حسب الشهر المحجوز لا تاريخ الدفع): الدفعات المختومة بـ forMonth (تُختم عند التأكيد، ولدفعات الأشهر السابقة من زر «تثبيت» في التطبيق)
+  const revRows = [["تاريخ الدفع", "اللاعب / المشتري", "القسم", "النوع", "الطريقة", "المبلغ", "شهر الإيراد"]];
+  let revTotal = 0;
+  try {
+    const rs = await db.collection("payments").where("forMonth", "==", month).get();
+    for (const d of rs.docs) {
+      const p = d.data();
+      if (p.status !== "verified") continue;
+      const amt = Number(p.amount) || 0;
+      revTotal += amt;
+      revRows.push([sheetTs(p.verifiedAt), p.playerName || "", p.sport || "", p.forKind || "", p.method || "", amt, month]);
+    }
+  } catch (e) { console.log("revenue-by-month query failed:", e.message); }
+  revRows.push(["", "", "", "", "الإجمالي", revTotal, month]);
+
+  // v87: شيت كل مدرب لهذا الشهر — اليوم | التاريخ | وقت البداية | وقت النهاية (أول تمرين في اليوم إلى آخر تمرين، من جدول المدرب)
+  const coachTabs = [];
+  {
+    const spans = new Map(); // coachId -> { name, days: Map(date -> [start, end]) }
+    const add = (cid, cname, date, s, e) => {
+      if (!cid || !(e > s) || !String(date).startsWith(month)) return;
+      if (!spans.has(cid)) spans.set(cid, { name: cname || "", days: new Map() });
+      const c = spans.get(cid);
+      if (!c.name && cname) c.name = cname;
+      const cur = c.days.get(date);
+      if (!cur) c.days.set(date, [s, e]);
+      else { if (s < cur[0]) cur[0] = s; if (e > cur[1]) cur[1] = e; }
+    };
+    for (const m of slotDocs) {
+      if (String(m.bookingType || "") === "courtBooking") continue;
+      const s = timeMin(m.startTime);
+      let e = timeMin(m.endTime);
+      if (e <= s) e += 1440;
+      add(String(m.coachId || ""), m.coachName || "", m.date, s, e);
+    }
+    try { // نقل / إضافة ليوم واحد داخل جدول مدرب قد يقع خارج مواعيده الثابتة
+      const ovs = await db.collection("daily_overrides").where("toDate", ">=", `${month}-01`).where("toDate", "<=", `${month}-31`).get();
+      for (const d of ovs.docs) {
+        const o = d.data();
+        if ((o.type !== "move" && o.type !== "add") || !o.toCoachDocId || !o.toStartTime || !o.toEndTime) continue;
+        const s = timeMin(o.toStartTime);
+        let e = timeMin(o.toEndTime);
+        if (e <= s) e += 1440;
+        add(String(o.toCoachDocId), o.toCoachName || "", o.toDate, s, e);
+      }
+    } catch (e) { console.log("coach sheet overrides failed:", e.message); }
+    const hm = (min) => { const m = min % 1440; const h = Math.floor(m / 60); const h12 = h % 12 === 0 ? 12 : h % 12; return `${pad(h12)}:${pad(m % 60)} ${h < 12 ? "AM" : "PM"}`; };
+    for (const [cid, c] of spans) {
+      const rows = [["اليوم", "التاريخ", "وقت البداية", "وقت النهاية"]];
+      for (const date of [...c.days.keys()].sort()) { const [s, e] = c.days.get(date); rows.push([SHEET_DAY_AR[sheetDow(date)] || "", date, hm(s), hm(e)]); }
+      coachTabs.push({ title: `مدرب ${c.name || cid} ${month}`, rows });
+    }
+  }
   const shopRows = [["معرّف الطلب", "التاريخ", "الحالة", "المشتري", "المبلغ", "باقي الحقول"]];
   for (const d of await byCreated("shop_orders")) { const o = d.data(); shopRows.push([d.id, sheetTs(o.createdAt), o.status || "", o.buyerName || "", o.amount ?? "", sheetRaw(o, ["createdAt", "status", "buyerName", "amount"])]); }
 
@@ -2181,9 +2315,11 @@ async function mirrorMonth(token, titles, month) {
   out[`تدقيق ${month}`] = await writeTab(token, titles, `تدقيق ${month}`, audit.length > 1 ? audit : [["النوع", "الموعد / الحجز", "التفاصيل"], ["لا توجد تعارضات", "", ""]]);
   out[`حجوزات أخرى ${month}`] = await writeTab(token, titles, `حجوزات أخرى ${month}`, otherRows);
   out[`الخزينة ${month}`] = await writeTab(token, titles, `الخزينة ${month}`, payRows);
+  out[`إيراد حجوزات ${month}`] = await writeTab(token, titles, `إيراد حجوزات ${month}`, revRows);
+  out[`شيتات المدربين ${month}`] = await writeTabsBatch(token, titles, coachTabs);
   out[`المتجر ${month}`] = await writeTab(token, titles, `المتجر ${month}`, shopRows);
   out.__audit = audit.length - 1;
-  out.__reads = slotsSnap.size + bookSnap.size + others.length + payRows.length + shopRows.length;
+  out.__reads = slotsSnap.size + bookSnap.size + others.length + payRows.length + shopRows.length + revRows.length;
   return out;
 }
 

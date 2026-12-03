@@ -530,6 +530,7 @@ async function mirrorRestrictionToDevices(parentId, fields, extraDeviceId) {
 async function addStrike(b) {
   const parentId = String(b.parentId || "");
   if (!parentId) return 0;
+  if (await isReviewerUid(parentId)) return 0; // v88: حسابات مراجعة Google Play لا تُقيَّد أبدًا (لا أثر ما لم تُدرج في system_settings/review_mode)
   const isMonthly = b.category === "monthly";
   const kind = isMonthly ? "monthly" : "individual";
   const created = b.createdAt ? cairo(b.createdAt.toDate()) : cairo();
@@ -599,6 +600,77 @@ async function processMonthlyOverdue() {
     applied += await addStrike(b);
   }
   console.log("monthly overdue strikes:", applied);
+}
+
+// ---------- v88) وضع المراجعة (حسابات مراجع Google Play) ----------
+// المستند system_settings/review_mode = { enabled: true, uids: ["<uid>", ...], keepMinutes: 360 } (يضبطه الأدمن من Firebase Console).
+// بدونه (أو enabled != true) لا يتغير أي سلوك ولا تفعل reviewerSupport شيئًا. لا يُمسّ إلا الحسابات المدرجة في uids:
+//  - لا مخالفات ولا تقييد لها (addStrike) وأي قيد قديم على حسابها نفسه يُرفع (قيود الأجهزة لا تُمسّ هنا)
+//  - حجوزاتها التجريبية غير المؤكدة (قيد المراجعة / بانتظار السداد / إيصال مرفوع) تُلغى بعد keepMinutes ويتحرر مقعدها،
+//    فلا يبقى مقعد حقيقي محجوزًا لحساب مراجعة. الحجز المؤكَّد لا يُمسّ أبدًا (قراره للإدارة).
+let reviewModeCache = null;
+async function reviewMode() {
+  if (reviewModeCache) return reviewModeCache;
+  let d = {};
+  try { d = (await db.collection("system_settings").doc("review_mode").get()).data() || {}; } catch (e) { d = {}; }
+  const uids = d.enabled === true && Array.isArray(d.uids) ? d.uids.map((x) => String(x).trim()).filter(Boolean).slice(0, 20) : [];
+  const keep = Number(d.keepMinutes);
+  reviewModeCache = { uids: new Set(uids), keepMs: (Number.isFinite(keep) ? Math.min(Math.max(keep, 30), 10080) : 360) * 60000 };
+  return reviewModeCache;
+}
+async function isReviewerUid(uid) { return (await reviewMode()).uids.has(String(uid || "")); }
+
+async function reviewerSupport() {
+  const m = await reviewMode();
+  if (!m.uids.size) return;
+  const OPEN = ["pendingReview", "approvedAwaitingPayment", "paymentSubmitted"];
+  let cancelled = 0, cleared = 0;
+  for (const uid of m.uids) {
+    const tag = uid.slice(0, 4) + "…";
+    // قيد قديم على الحساب نفسه (إن وُجد): يُرفع. حساب المراجعة لا يُقيَّد.
+    try {
+      const r = await db.collection("restrictions").doc(uid).get();
+      const x = r.exists ? (r.data() || {}) : null;
+      if (x && (x.individualUntil || x.monthlyUntil || (x.strikes && Object.keys(x.strikes).length))) {
+        await r.ref.update({
+          individualUntil: FieldValue.delete(), individualLevel: 0, monthlyUntil: FieldValue.delete(), monthlyLevel: 0,
+          strikes: {}, updatedAt: FieldValue.serverTimestamp(),
+        });
+        cleared++;
+      }
+    } catch (e) { console.log("review restriction clear failed", tag, e.message); }
+    // حجوزات تجريبية معلّقة منذ أكثر من keepMinutes: إلغاء + تحرير المقاعد (بلا مخالفة). نفس مسار cancelUnpaid (علم slotsReleasePending).
+    try {
+      const snap = await db.collection("bookings").where("parentId", "==", uid).limit(100).get();
+      for (const d of snap.docs) {
+        const b = d.data();
+        if (!OPEN.includes(b.status)) continue;
+        const at = b.createdAt && typeof b.createdAt.toMillis === "function" ? b.createdAt.toMillis() : 0;
+        if (!at || Date.now() - at < m.keepMs) continue;
+        const ok = await db.runTransaction(async (tx) => {
+          const cur = (await tx.get(d.ref)).data();
+          if (!cur || !OPEN.includes(cur.status)) return false;
+          tx.update(d.ref, {
+            status: "cancelled", cancelledAt: FieldValue.serverTimestamp(),
+            cancellationReason: "حجز تجريبي لحساب المراجعة: أُلغي تلقائياً لتحرير الموعد",
+            cancellationKind: "review_cleanup", penaltyApplied: true, slotsReleasePending: true,
+          });
+          return true;
+        });
+        if (!ok) continue;
+        await releaseAllSlots(b, d.id);
+        await notify(uid, {
+          title: "ℹ️ أُلغي حجز تجريبي", titleEn: "ℹ️ A demo booking was cancelled",
+          body: `أُلغي حجز ${b.sport || ""} التجريبي تلقائياً لتحرير الموعد. يمكنك إنشاء حجز جديد في أي وقت.`,
+          bodyEn: `The demo ${b.sport || ""} booking was cancelled automatically to free the slot. You can create a new booking at any time.`,
+          type: "cancellation", relatedId: d.id,
+        });
+        await d.ref.update({ slotsReleasePending: FieldValue.delete(), cancelNotified: true });
+        cancelled++;
+      }
+    } catch (e) { console.log("review cleanup failed", tag, e.message); }
+  }
+  console.log("review accounts:", m.uids.size, "bookings cancelled:", cancelled, "restrictions cleared:", cleared);
 }
 
 // ---------- 5) الدورة الشهرية (التثبيت / التجديد / السداد) ----------
@@ -2400,12 +2472,12 @@ async function syncCoachTeams() {
 // وكل تشغيل يقرأ مستندات Firestore (حصة مجانية 50 ألف قراءة يومياً مشتركة مع التطبيق). ليلاً (12 م – 6 ص) تُضاعَف ×3.
 const JOB_EVERY_MIN = {
   purgeDeletedAuthUsers: 360, auditAuthUsers: 720, deleteUnpaidShopOrders: 15, expireUnpaidBookings: 10,
-  processPenalties: 15, processMonthlyOverdue: 30, runMonthlyCycle: 10, coachDailyNotice: 15, adminApprovalReminder: 30,
+  processPenalties: 15, processMonthlyOverdue: 30, reviewerSupport: 60, runMonthlyCycle: 10, coachDailyNotice: 15, adminApprovalReminder: 30,
 };
 
 (async () => {
   if (process.env.MODE === "check") { await checkMode(); return; }
-  const jobs = [purgeDeletedAuthUsers, auditAuthUsers, sweepVendorQueue, deleteUnpaidShopOrders, expireUnpaidBookings, processPenalties, processMonthlyOverdue, runMonthlyCycle, sweepReplacements, coachDailyNotice, memberSessionReminders, coachEvaluationPrompts, adminApprovalReminder, syncCoachTeams];
+  const jobs = [purgeDeletedAuthUsers, auditAuthUsers, sweepVendorQueue, deleteUnpaidShopOrders, expireUnpaidBookings, processPenalties, processMonthlyOverdue, reviewerSupport, runMonthlyCycle, sweepReplacements, coachDailyNotice, memberSessionReminders, coachEvaluationPrompts, adminApprovalReminder, syncCoachTeams];
   const failed = [];
   const statusRef = db.collection("system_settings").doc("automation_status");
   let jobLast = {};

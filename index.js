@@ -8,6 +8,7 @@
 // 8) تذكير اللاعبين/أولياء الأمور بحصص اليوم: إشعار صباحي + تذكير قبل الحصة بساعتين
 // 9) حذف حسابات الدخول نهائياً بعد حذف العضو من التطبيق   10) فحص الحسابات عند الطلب (حسابات بلا ملف / ملفات بلا حساب)
 // 11) تذكير الأدمن باعتماد جداول المدربين لغد (من 6 م، ومتابعة 9 م)   12) فريق كل مدرب (coach_players) بعد أن صارت القواعد تحجب غير الأيام المعتمدة
+// 13) (v96) الإشعارات المجدولة: ما كتبه الأدمن في التطبيق مع وقت إرسال يُرسَل في أول تشغيل بعد ذلك الوقت
 
 const admin = require("firebase-admin");
 const FieldValue = admin.firestore.FieldValue;
@@ -91,7 +92,7 @@ function statusFor(uid, r) {
   return "sent";
 }
 
-async function logPush(batchId, kind, n, result, error) {
+async function logPush(batchId, kind, n, result, error, origin = "auto") {
   try {
     const ids = Object.keys(result);
     if (!ids.length) return;
@@ -99,7 +100,7 @@ async function logPush(batchId, kind, n, result, error) {
     for (const st of Object.values(result)) counts[st] = (counts[st] || 0) + 1;
     await db.collection("push_log").doc(batchId).set({
       kind,
-      origin: "auto",
+      origin,
       title: String(n.title || "").slice(0, 300),
       body: String(n.body || "").slice(0, 1000),
       ...(n.titleEn ? { titleEn: String(n.titleEn).slice(0, 300) } : {}),
@@ -1426,17 +1427,20 @@ function suggestedIndexOf(o) {
 
 // إشعار اقتراح البديل للأدمن. relatedId = رقم العرض، فيفتح الضغط عليه شاشة «البدلاء بالنقاط» للموافقة وإرسال العرض للعضو.
 // declinedName: اسم من اعتذر للتو (عند اقتراح بديل آخر بعد الرفض)
-function suggestionNotice(o, cand, offerId, declinedName) {
+// timedOutName (v99): اسم من لم يرد على العرض خلال المهلة فأُلغي عرضه
+function suggestionNotice(o, cand, offerId, declinedName, timedOutName) {
   const when = `${o.date} ${o.startTime || ""}`.trim();
-  const next = !!declinedName;
+  const next = !!declinedName || !!timedOutName;
+  const why = timedOutName ? `لم يردّ ${timedOutName} على موعد ${when} خلال المهلة فأُلغي العرض.` : `رفض ${declinedName} موعد ${when}.`;
+  const whyEn = timedOutName ? `${timedOutName} did not answer for ${when} in time, so the offer was cancelled.` : `${declinedName} declined ${when}.`;
   return {
     title: next ? "اقتراح بديل آخر" : "اقتراح بديل لموعد شاغر",
     titleEn: next ? "Another replacement suggested" : "Replacement suggestion for a free slot",
     body: next
-      ? `رفض ${declinedName} موعد ${when}. يقترح النظام الآن ${cand.playerName} (${cand.points} نقطة). اضغط للموافقة وإرسال العرض له.`
+      ? `${why} يقترح النظام الآن ${cand.playerName} (${cand.points} نقطة). اضغط للموافقة وإرسال العرض له.`
       : `اعتذر ${o.apologizerName} عن تمرينة ${when}. يقترح النظام ${cand.playerName} (${cand.points} نقطة) بديلاً. اضغط للموافقة وإرسال العرض له.`,
     bodyEn: next
-      ? `${declinedName} declined ${when}. The system now suggests ${cand.playerName} (${cand.points} pts). Tap to approve and send the offer.`
+      ? `${whyEn} The system now suggests ${cand.playerName} (${cand.points} pts). Tap to approve and send the offer.`
       : `${o.apologizerName} apologized for ${when}. The system suggests ${cand.playerName} (${cand.points} pts) as a replacement. Tap to approve and send the offer.`,
     type: "booking",
     relatedId: offerId,
@@ -1630,9 +1634,88 @@ async function applyDecision(doc) {
   });
 }
 
+// د) v99: موعد التمرينة بدأ أو مضى: لا يمكن أن يأتي بديل. يُغلق العرض بصمت (بلا إشعارات ولا فتح للحجز، فالموعد مضى).
+//    يشمل العروض المعلّقة (بانتظار الرد أو قرار الأدمن)، أما المقبولة فيطبّقها applyDecision كما هي.
+const STALE_STATUSES = ["pending", "open", "offered", "rejected"];
+
+function sessionHasStarted(o, now) {
+  const day = parseYmd(o.date);
+  if (!day) return false;
+  const mins = o.startTime ? minutesOf(o.startTime) : 24 * 60 - 1;
+  return new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, mins) <= now;
+}
+
+async function closePassedOffers() {
+  const snap = await db.collection(OFFERS).where("status", "in", STALE_STATUSES).get();
+  if (snap.empty) return;
+  const now = cairo();
+  for (const doc of snap.docs) {
+    const o = doc.data();
+    if (!sessionHasStarted(o, now)) continue;
+    try {
+      await claimOffer(doc.ref, o.status, { status: "closed", currentParentId: "", closedReason: "session_passed" });
+    } catch (e) { console.log("close passed offer failed", doc.id, e.message); }
+  }
+}
+
+// هـ) v99: مهلة رد اللاعب المرشَّح على العرض (ساعة من الإخطار، وتُكتب في العرض expiresAt من التطبيق).
+//    انتهت المهلة بلا رد: يُلغى العرض، ويُقترح البديل التالي على الأدمن (والأدمن هو من يوافق ويرسل).
+const OFFER_REPLY_MS_DEFAULT = 60 * 60 * 1000;
+
+function offerDeadlineMs(o) {
+  if (o.expiresAt && o.expiresAt.toMillis) return o.expiresAt.toMillis();
+  if (o.offeredAt && o.offeredAt.toMillis) return o.offeredAt.toMillis() + OFFER_REPLY_MS_DEFAULT; // عروض قبل v99
+  return null;
+}
+
+async function expireUnansweredOffers() {
+  const snap = await db.collection(OFFERS).where("status", "==", "offered").get();
+  if (snap.empty) return;
+  const nowMs = Date.now();
+  for (const doc of snap.docs) {
+    const o = doc.data();
+    const dl = offerDeadlineMs(o);
+    if (dl == null || dl > nowMs) continue;
+    try { await expireOffer(doc, o); } catch (e) { console.log("expire offer failed", doc.id, e.message); }
+  }
+}
+
+async function expireOffer(doc, o) {
+  const queue = Array.isArray(o.queue) ? o.queue : [];
+  const idx = Number.isFinite(Number(o.index)) ? Math.trunc(Number(o.index)) : -1;
+  if (idx < 0 || idx >= queue.length) { await claimOffer(doc.ref, "offered", { status: "open", currentParentId: "" }); return; }
+  const c = queue[idx];
+  const cName = String(c.playerName), cParent = String(c.parentId), cPlayer = String(c.playerId);
+  // لم يرفض، فلا يدخل في declinedIds: يُتجاوز في الاقتراح التلقائي فقط ويبقى للأدمن أن يختاره يدوياً
+  const skipped = [...new Set([...(o.skippedIds || []).map(String), cPlayer])];
+  if (!(await claimOffer(doc.ref, "offered", { status: "open", currentParentId: "", skippedIds: skipped, expiredAt: FieldValue.serverTimestamp() }))) return;
+
+  const when = `${o.date} ${o.startTime || ""}`.trim();
+  await notify(cParent, {
+    title: "انتهت مهلة الرد على الترشيح", titleEn: "The time to answer the nomination ended",
+    body: `لم يصلنا ردّك على ترشيح ${cName} لموعد ${when} خلال المهلة، فأُلغي العرض وسيُعرض الموعد على غيرك.`,
+    bodyEn: `We did not get your answer for ${cName} on ${when} in time, so the offer was cancelled and the slot will be offered to someone else.`,
+    type: "booking",
+  });
+
+  const sIdx = suggestedIndexOf({ ...o, skippedIds: skipped });
+  if (sIdx >= 0) {
+    await notifyAdmins(suggestionNotice(o, queue[sIdx], doc.id, "", cName));
+  } else {
+    await notifyAdmins({
+      title: "لم يردّ المرشح على العرض", titleEn: "The candidate did not answer the offer",
+      body: `لم يردّ ${cName} على موعد ${when} خلال المهلة فأُلغي العرض. لا يوجد اقتراح تلقائي متبقٍ؛ اختر يدوياً من "البدلاء بالنقاط" أو ألغِ التبديل.`,
+      bodyEn: `${cName} did not answer for ${when} in time, so the offer was cancelled. No automatic suggestion is left; choose manually in "Replacements" or cancel the swap.`,
+      type: "booking", relatedId: doc.id,
+    });
+  }
+}
+
 async function sweepReplacements() {
+  await closePassedOffers();
   await buildPendingOffers();
   await openExpiredHolds();
+  await expireUnansweredOffers();
   await applyReplacementDecisions();
 }
 
@@ -1949,6 +2032,7 @@ async function checkMode() {
   console.log("حجوزات إيصالها بانتظار مراجعة الأدمن (لن تُلغى):", await cnt("bookings", "status", "==", "paymentSubmitted"));
   for (const st of ["pending", "open", "accepted", "rejected"]) console.log(`عروض بدلاء بحالة ${st}:`, await cnt("replacement_offers", "status", "==", st));
   console.log("قائمة الانتظار (waiting):", await cnt("waitlist", "status", "==", "waiting"));
+  console.log("إشعارات مجدولة بانتظار موعدها:", await cnt("scheduled_notifications", "status", "==", "scheduled"));
   console.log("=== انتهى الفحص بنجاح ✅ ===");
 }
 
@@ -2468,6 +2552,131 @@ async function syncCoachTeams() {
   console.log("coach teams synced:", changed);
 }
 
+// ---------- 13) الإشعارات المجدولة (v96) ----------
+// يكتبها الأدمن من التطبيق في scheduled_notifications مع وقت الإرسال (scheduledFor)، ويحمل المستند الحقل dueAt ما دام ينتظر.
+// المهمة تقرأ ما حان وقته فقط (استعلام على dueAt وحده، بلا فهرس مركّب)، فلا تكلّف إلا قراءة واحدة حين لا يوجد شيء مستحق.
+// حالات المستند: scheduled -> sending -> sent | failed ، أو cancelled (من التطبيق). لا تُرسَل مرتين: المستند يُحجَز بمعاملة قبل الإرسال.
+// المهمة لا ترمي خطأً أبداً: أي فشل يُكتب في المستند نفسه ولا يؤثر على بقية المهام.
+const SCHEDULED_COL = "scheduled_notifications";
+const SCHEDULED_STUCK_MS = 20 * 60000;   // مستند بقي «يُرسل» أكثر من 20 دقيقة = تشغيل سابق انقطع في منتصفه
+
+async function claimScheduled(ref) {
+  return db.runTransaction(async (t) => {
+    const s = await t.get(ref);
+    const d = s.data();
+    if (!d) return null;
+    if (d.status === "sending") {
+      const at = d.claimedAt && d.claimedAt.toMillis ? d.claimedAt.toMillis() : 0;
+      // لا نعيد الإرسال: ربما وصل لبعض الأعضاء. نعلّمه فاشلاً ليراجع الأدمن سجل الإشعارات
+      if (Date.now() - at > SCHEDULED_STUCK_MS) {
+        t.update(ref, { status: "failed", error: "interrupted while sending: check the notification log before sending again", dueAt: FieldValue.delete() });
+      }
+      return null;
+    }
+    if (d.status !== "scheduled") { // أُلغي أو أُرسل: نُسقط حقل الموعد فقط
+      t.update(ref, { dueAt: FieldValue.delete() });
+      return null;
+    }
+    t.update(ref, { status: "sending", claimedAt: FieldValue.serverTimestamp(), attempts: (Number(d.attempts) || 0) + 1 });
+    return d;
+  });
+}
+
+async function scheduledRecipients(d) {
+  const muted = [], targets = [];
+  if (d.audience === "selected") {
+    const ids = [...new Set((Array.isArray(d.userIds) ? d.userIds : []).map(String).filter(Boolean))];
+    for (let i = 0; i < ids.length; i += 100) {
+      const snaps = await db.getAll(...ids.slice(i, i + 100).map((id) => db.collection("users").doc(id)));
+      for (const u of snaps) {
+        if (!u.exists) continue; // حُذف حسابه بعد الجدولة
+        (u.data().notificationsMuted === true ? muted : targets).push(u.id);
+      }
+    }
+  } else {
+    const users = await db.collection("users").get();
+    for (const u of users.docs) {
+      const x = u.data();
+      if (x.role === "courtManager") continue; // كالبث العام في التطبيق: مدير الملاعب لا يصله إلا ما يحوّله له الأدمن
+      (x.notificationsMuted === true ? muted : targets).push(u.id);
+    }
+  }
+  return { muted, targets };
+}
+
+async function processScheduled(ref) {
+  const claimed = await claimScheduled(ref);
+  if (!claimed) return;
+  const n = { title: String(claimed.title || ""), body: String(claimed.body || ""), type: "general" };
+  const wantPush = claimed.push !== false;
+  let created = 0; // كم إشعاراً داخل التطبيق أُنشئ (لو صفر فالمحاولة آمنة الإعادة)
+  try {
+    const { muted, targets } = await scheduledRecipients(claimed);
+    const batchId = db.collection("push_log").doc().id;
+    const result = {};
+    for (const id of muted) result[id] = "muted";
+    let firstError = "";
+    for (let i = 0; i < targets.length; i += 400) {
+      const chunk = targets.slice(i, i + 400);
+      const batch = db.batch();
+      for (const id of chunk) {
+        batch.set(db.collection("notifications").doc(), {
+          userId: id, batchId, title: n.title, body: n.body, type: "general", relatedId: null,
+          ...(wantPush ? { viaRelay: true } : {}), isRead: false, createdAt: FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      created += chunk.length;
+      if (!wantPush) { for (const id of chunk) result[id] = "inapp"; continue; }
+      let r;
+      try {
+        r = await pushTo({ include_aliases: { external_id: chunk } }, n, "");
+      } catch (e) {
+        for (const id of chunk) result[id] = "failed";
+        if (!firstError) firstError = String(e.message || e);
+        continue;
+      }
+      for (const id of chunk) result[id] = statusFor(id, r);
+      if (!firstError && r && (r.skipped || r.error)) firstError = r.skipped ? "missing-onesignal-secrets" : r.error;
+    }
+    await logPush(batchId, "group", n, result, firstError, "manual");
+    await ref.update({
+      status: created === 0 ? "failed" : "sent",
+      sentAt: FieldValue.serverTimestamp(),
+      delivered: created,
+      muted: muted.length,
+      batchId,
+      ...(created === 0 ? { error: "no recipients: everyone chosen has muted notifications or no longer has an account" } : {}),
+      ...(firstError ? { pushError: String(firstError).slice(0, 200) } : {}),
+      dueAt: FieldValue.delete(),
+    });
+    console.log(`scheduled notification ${ref.id}: delivered ${created}, muted ${muted.length}${firstError ? ", push issue: " + firstError : ""}`);
+  } catch (e) {
+    const msg = String(e && e.message ? e.message : e).slice(0, 250);
+    const tries = (Number(claimed.attempts) || 0) + 1;
+    try {
+      if (created === 0 && tries < 3) await ref.update({ status: "scheduled", lastError: msg }); // لم يُرسَل شيء: نعيد المحاولة في التشغيل التالي
+      else await ref.update({ status: "failed", error: msg, dueAt: FieldValue.delete() });         // أُرسل بعضه: لا نكرر الإرسال
+    } catch (e2) {
+      console.log("scheduled notification state update failed:", ref.id, e2.message);
+    }
+    console.log("scheduled notification error:", ref.id, msg);
+  }
+}
+
+async function sendScheduledNotifications() {
+  let due;
+  try {
+    due = await db.collection(SCHEDULED_COL).where("dueAt", "<=", Timestamp.now()).limit(10).get();
+  } catch (e) {
+    console.log("scheduled notifications: query failed", e.message);
+    return;
+  }
+  for (const doc of due.docs) {
+    try { await processScheduled(doc.ref); } catch (e) { console.log("scheduled notification skipped:", doc.id, e.message); }
+  }
+}
+
 // v85: الحد الأدنى بين تشغيلين لكل مهمة (بالدقائق). الوسيط يوقظ السكربت كل 5 دقائق، لكن أغلب المهام لا تحتاج هذه الدقة،
 // وكل تشغيل يقرأ مستندات Firestore (حصة مجانية 50 ألف قراءة يومياً مشتركة مع التطبيق). ليلاً (12 م – 6 ص) تُضاعَف ×3.
 const JOB_EVERY_MIN = {
@@ -2477,7 +2686,7 @@ const JOB_EVERY_MIN = {
 
 (async () => {
   if (process.env.MODE === "check") { await checkMode(); return; }
-  const jobs = [purgeDeletedAuthUsers, auditAuthUsers, sweepVendorQueue, deleteUnpaidShopOrders, expireUnpaidBookings, processPenalties, processMonthlyOverdue, reviewerSupport, runMonthlyCycle, sweepReplacements, coachDailyNotice, memberSessionReminders, coachEvaluationPrompts, adminApprovalReminder, syncCoachTeams];
+  const jobs = [sendScheduledNotifications, purgeDeletedAuthUsers, auditAuthUsers, sweepVendorQueue, deleteUnpaidShopOrders, expireUnpaidBookings, processPenalties, processMonthlyOverdue, reviewerSupport, runMonthlyCycle, sweepReplacements, coachDailyNotice, memberSessionReminders, coachEvaluationPrompts, adminApprovalReminder, syncCoachTeams];
   const failed = [];
   const statusRef = db.collection("system_settings").doc("automation_status");
   let jobLast = {};
